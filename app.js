@@ -130,90 +130,182 @@ function relation(p) {
 }
 const maybe = p => /probable|possible/i.test(p.confidence || '')
 
-/* ---------- the tree: parents always sit directly above their children ---------- */
-let tree, quilt, tiles = new Map(), geo = {}
-const GAP = 1.5
+/* ---------- the tree ----------
+   Two scenes drawn by the same code. "Whole": the home person and every ancestor. "Family": one person with
+   grandparents, parents, aunts and uncles, brothers and sisters, partners and all descendants.
+   Depth (d) counts generations back; across (a) is the position within a generation. */
+let tree, canvas, wires, cards = new Map(), scene, geo = {}, upright = (() => { try { return !!localStorage.upright } catch {} })(), last = 0
+const kidsOf = id => data.people.filter(x => x.father === id || x.mother === id)
+const matesOf = p => [...new Set(kidsOf(p.id).flatMap(x => [x.father, x.mother]))].map(get).filter(x => x && x !== p)
+const byBirth = (a, b) => (year(a.birth) || 9999) - (year(b.birth) || 9999)
+const sibsOf = p => data.people.filter(x => x !== p && (p.father && x.father === p.father || p.mother && x.mother === p.mother)).sort(byBirth)
+
+/* Blocks are packed as closely as they can be without two people in one generation touching. */
+function block(people, d, main) { const nodes = people.map((p, i) => ({ p, d, a: i, rel: p !== main })); return { nodes, at: nodes.find(n => n.p === main)?.a || 0 } }
+const shift = (b, by) => { b.nodes.forEach(n => n.a += by); b.at += by; return b }
+function pack(blocks) {
+  const out = []
+  for (const b of blocks) {
+    let by = -Infinity
+    for (const n of b.nodes) for (const m of out) if (m.d === n.d) by = Math.max(by, m.a - n.a + 1.12)
+    if (by > -Infinity) shift(b, by); else if (out.length) shift(b, blocks[0].at - b.at + 1.12)
+    out.push(...b.nodes)
+  }
+  return { nodes: out, at: (blocks[0].at + blocks.at(-1).at) / 2 }
+}
+function above(p, d, levels, seen, extra, side = 0) {
+  if (seen.has(p.id)) return null; seen.add(p.id)
+  const sibs = d <= extra && side ? sibsOf(p).filter(s => !seen.has(s.id)) : []; sibs.forEach(s => seen.add(s.id))
+  const own = block(side < 0 ? [...sibs, p] : [p, ...sibs], d, p)
+  const ups = levels > 0 ? [get(p.father), get(p.mother)].map((x, i, all) => x && above(x, d + 1, levels - 1, seen, extra, all[0] && all[1] ? (i ? 1 : -1) : 1)).filter(Boolean) : []
+  if (!ups.length) return own
+  const top = pack(ups); shift(own, top.at - (sibs.length ? (own.nodes[0].a + own.nodes.at(-1).a) / 2 : own.at)); return { nodes: [...own.nodes, ...top.nodes], at: own.at }
+}
+function below(p, d, seen) {
+  if (seen.has(p.id)) return null; seen.add(p.id)
+  const mates = matesOf(p).filter(m => !seen.has(m.id)); mates.forEach(m => seen.add(m.id))
+  const own = block([p, ...mates], d, p); own.nodes.forEach(n => n.rel = n.p !== p)
+  const kids = kidsOf(p.id).sort(byBirth).map(k => below(k, d - 1, seen)).filter(Boolean)
+  if (kids.length) { const b = pack(kids); shift(b, mates.length / 2 - b.at); own.nodes.push(...b.nodes) }
+  return own
+}
+function compose(id) {
+  const p = get(id) || get(data.root), seen = new Set(); let nodes
+  if (!id) { const own = above(p, 0, 99, seen, -1), kids = kidsOf(p.id).sort(byBirth).map(c => below(c, -1, seen)).filter(Boolean); nodes = own.nodes; if (kids.length) { const b = pack(kids); shift(b, own.at - b.at); nodes.push(...b.nodes) } }
+  else {
+    const levels = wide() && innerHeight > 600 ? 3 : 2, mates = matesOf(p), sibs = sibsOf(p), row = [...sibs, p, ...mates.filter(m => !sibs.includes(m))] // the partner sits last, clear of the brothers and sisters
+    row.forEach(x => seen.add(x.id))
+    const own = block(row, 0, p), ups = [get(p.father), get(p.mother)].map((x, i, all) => x && above(x, 1, levels - 1, seen, 1, all[0] && all[1] ? (i ? 1 : -1) : 1)).filter(Boolean)
+    if (ups.length) { const top = pack(ups); shift(top, sibs.length / 2 - top.at); own.nodes.push(...top.nodes) }
+    const kids = kidsOf(p.id).sort(byBirth).map(k => below(k, -1, seen)).filter(Boolean)
+    if (kids.length) { const b = pack(kids); shift(b, own.at + mates.length / 2 - b.at); own.nodes.push(...b.nodes) }
+    nodes = own.nodes
+  }
+  const lo = Math.min(...nodes.map(n => n.a)), d0 = Math.min(...nodes.map(n => n.d)); nodes.forEach(n => { n.a -= lo; n.d -= d0 })
+  const cols = new Map(); for (const n of nodes) cols.set(n.d, [...(cols.get(n.d) || []), n])
+  for (const c of cols.values()) { c.sort((x, y) => x.a - y.a); c.forEach((n, i) => n.room = Math.min(3, i ? n.a - c[i - 1].a : 3, i < c.length - 1 ? c[i + 1].a - n.a : 3)) }
+  const span = Math.max(...nodes.map(n => n.a)) + 1; nodes.forEach(n => n.room = Math.min(n.room, 2 * n.a + 1, 2 * (span - n.a) - 1))
+  const at = new Map(nodes.map(n => [n.p.id, n])), fams = new Map()
+  for (const n of nodes) {
+    const ps = [at.get(n.p.father), at.get(n.p.mother)].filter(x => x && x.d === n.d + 1); if (!ps.length) continue
+    const key = n.p.father + '|' + n.p.mother; if (!fams.has(key)) fams.set(key, { ps, ks: [] }); fams.get(key).ks.push(n)
+  }
+  const heads = Array.from({ length: Math.max(...nodes.map(n => n.d)) + 1 }, (_, i) => {
+    const g = i + d0; return { '-1': 'Children', '-2': 'Grandchildren', 0: '', 1: 'Parents', 2: 'Grandparents', 3: 'Great-grandparents' }[g] ?? (g > 0 ? g - 2 + '× great-grandparents' : (g < -3 ? -g - 2 + '× great' : 'Great') + '-grandchildren')
+  })
+  return { id, nodes, at, fams: [...fams.values()], heads, d0, deep: heads.length, span }
+}
+/* The line of descent from the home person to someone, one parent at a time. */
+function trail(id) {
+  const w = L.where.get(id); if (!w) return []; const out = []
+  if (w.kind === 'direct') for (let c = w.cell; c; c = c.child) out.unshift(c.p)
+  else if (w.kind === 'sib' && w.cell.up.length) for (let c = w.cell.up[0]; c; c = c.child) out.unshift(c.p)
+  else for (let c = w.cell; c; c = c.child) out.unshift(c.p)
+  if (w.kind !== 'direct') out.push(get(id)); return out
+}
 function treeView() {
   if (!data.people.length) { main.innerHTML = '<div class="empty"><h1>Start your family tree</h1><p class="soft">Add yourself, then follow each branch back in time.</p>' + btn('Add yourself', 'edit', 0, 'btn dark') + btn('Explore an example', 'example') + '</div>'; return }
-  main.innerHTML = '<div id="tree"><div id="quilt"></div></div>'
-  tree = $('#tree'); quilt = $('#quilt'); tiles.clear(); gestures(); measure(); draw(k)
+  main.innerHTML = '<div id="trail" hidden></div><div id="tree"><div id="canvas"><svg id="wires" aria-hidden="true"></svg></div></div>'
+  tree = $('#tree'); canvas = $('#canvas'); wires = $('#wires'); cards.clear(); gestures(); stage(selected)
+}
+/* Choose a scene, size it for this screen, and glide everyone to their new place. */
+function stage(id, glide) {
+  const was = glide ? new Map([...cards].map(([i, e]) => [i, e.getBoundingClientRect()])) : null
+  if (id) last = id
+  scene = compose(id); k = 1; $('#trail').hidden = !id
+  if (id) $('#trail').innerHTML = trail(id).map((p, i, all) => '<button data-go="p/' + p.id + '"' + (p.id === id ? ' aria-current="true"' : '') + ' style="--k:' + colour(p) + '">' + esc(i === all.length - 1 || !i ? plain(p.name) : wide() ? short(p.name) : plain(p.name).split(' ')[0]) + '</button>').join('<i>›</i>')
+  tree.style.bottom = id && !wide() ? 'var(--peek)' : ''; tree.style.top = id ? 'calc(var(--head) + env(safe-area-inset-top,0px) + 40px)' : ''
+  measure(); draw(1); $('#trail').scrollLeft = 9999
+  const n = scene.at.get(id)
+  if (n) tree.scrollTo({ left: n.x + n.w / 2 - tree.clientWidth / 2, top: n.y + n.h / 2 - tree.clientHeight / 2, behavior: 'instant' }); else { const h = scene.at.get(data.root); tree.scrollTo({ left: upright ? h.x + h.w / 2 - tree.clientWidth / 2 : 0, top: upright ? geo.ch : h.y + h.h / 2 - tree.clientHeight / 2, behavior: 'instant' }) }
+  /* keep brothers and sisters in view too, as long as this person stays visible */
+  if (n && !upright) { const col = scene.nodes.filter(m => m.d === n.d), mid = (Math.min(...col.map(m => m.y)) + Math.max(...col.map(m => m.y + m.h))) / 2, h = tree.clientHeight; tree.scrollTop = clamp(n.y + n.h + (n.rel || !matesOf(n.p).length ? 14 : 66) - h, mid - h / 2, n.y - 40) }
+  if (n && geo.cw > tree.clientWidth) { const ds = scene.nodes.filter(m => m.d >= n.d - 1 && m.d <= n.d + 1), l = Math.min(...ds.map(m => m.x)); if (!upright) tree.scrollLeft = l - 8 }
+  if (!was || matchMedia('(prefers-reduced-motion:reduce)').matches) return
+  const ease = { duration: 480, easing: 'cubic-bezier(.3,.7,.2,1)' }
+  for (const [i, e] of cards) {
+    const a = was.get(i), b = e.getBoundingClientRect()
+    if (a) e.animate([{ transformOrigin: '0 0', transform: 'translate(' + (a.left - b.left) + 'px,' + (a.top - b.top) + 'px) scale(' + a.width / b.width + ',' + a.height / b.height + ')' }, { transformOrigin: '0 0', transform: 'none' }], ease)
+    else e.animate([{ opacity: 0 }, { opacity: 0, offset: .4 }, { opacity: 1 }], ease)
+  }
+  wires.animate([{ opacity: 0 }, { opacity: 0, offset: .5 }, { opacity: 1 }], ease)
 }
 function measure() {
-  const cs = getComputedStyle(document.documentElement), box = tree.getBoundingClientRect()
-  const full = innerHeight - box.top - (wide() ? 16 : $('nav').offsetHeight), gutter = wide() && innerWidth > 1100 ? 104 : 0
-  const rows = L.max + (L.below ? 1 : 0), base = clamp(36, full * .085, 64), h = Math.max(wide() ? 38 : 58, (full - base) / Math.max(rows, 1)), w = tree.clientWidth - gutter - (wide() ? 0 : 8)
-  const relw = w > 900 ? .7 : .22
-  const weigh = c => c.wt = Math.max(1 + c.rels.length * relw, c.up.reduce((s, x) => s + weigh(x), 0)); weigh(L.cells[0])
-  geo = { w, h, base, gutter, pad: wide() ? 0 : 4, total: base + rows * h, below: L.below ? h : 0 }
-  const pos = (c, x, w) => { c.x = x; c.w = w; const t = c.up.reduce((s, u) => s + u.wt, 0); c.up.forEach(u => { const uw = w * u.wt / t; pos(u, x, uw); x += uw }) }; pos(L.cells[0], 0, 1)
+  const w = tree.clientWidth, h = tree.clientHeight - 26, D = upright ? h : w, A = upright ? w : h, s = scene
+  if (!s.id) { geo.d = (D - 8) / s.deep; geo.a = Math.max(upright ? 46 : 17, (A - 6) / s.span); return }
+  const fit = (D - 10) / Math.min(s.deep, wide() ? 5 : 4)
+  geo.d = upright ? clamp(96, fit, 150) : clamp(92, fit, 200); geo.a = upright ? clamp(96, A / s.span, 130) : clamp(46, A / s.span, 62)
 }
+const wrap2 = n => { const w = n.split(' '); let best = [n], m = 99; for (let i = 1; i < w.length; i++) { const a = w.slice(0, i).join(' '), b = w.slice(i).join(' '), l = Math.max(a.length, b.length); if (l < m) { m = l; best = [a, b] } } return best }
 function text(p, w, h) {
-  const full = plain(p.name), sm = short(p.name), d = dates(p)
-  if (w < 64) {
-    const two = w >= 36 && d, size = n => Math.min(16, w * (two ? .4 : .78), h * .93 / (n.length * .53)), n = size(full) >= Math.min(12, size(sm)) ? full : sm
-    return { v: 1, s: size(n), html: '<span>' + esc(n) + (two ? '<em>' + d + '</em>' : '') + '</span>' }
+  let best = { score: -1 }; const d = dates(p)
+  for (const [n, full] of [[plain(p.name), 7], [short(p.name), 0]]) for (const lines of [[n], wrap2(n)]) for (const dt of d ? [d, ''] : ['']) {
+    const s = Math.min(16, (w - 7) / (Math.max(...lines.map(l => l.length)) * .53), (h - 3) / (lines.length * 1.13 + (dt ? .95 : 0)), dt ? (w - 6) / (dt.length * .47) : 99); if (dt && (dt.length * .57 * Math.max(s * .78, 8.5) > w - 2 || lines.length * s * 1.13 + Math.max(s * .78, 8.5) * 1.2 > h)) continue
+    const score = Math.min(s, 13) * 10 + Math.max(0, s - 13) + full + (dt ? 12 : 0)
+    if (score > best.score) best = { score, s, lines, dt }
   }
-  const n = w > 108 ? full : sm, longest = Math.max(...n.split(' ').map(x => x.length))
-  return { s: Math.min(w > 200 ? 19 : 17, (w - 10) / (longest * .56)), html: '<span>' + esc(n) + (d && h > 56 && w > 72 ? '<em>' + d + '</em>' : '') + '</span>' }
+  return { s: best.s, html: '<span>' + best.lines.map(esc).join('<br>') + (best.dt ? '<em>' + best.dt + '</em>' : '') + '</span>' }
 }
-function draw(nk, move) {
-  k = nk; const W = geo.w * k, used = new Set(), path = new Set(), out = []
-  if (selected) { const w = L.where.get(selected); if (w) { for (let c = w.cell; c; c = c.child) path.add(c.p.id); const up = c => { path.add(c.p.id); c.up.forEach(up) }; if (w.kind !== 'cousin' && w.kind !== 'partner') up(w.cell); w.cell.rels.forEach(r => path.add(r.id)); path.add(selected) } }
-  quilt.className = (move ? 'move ' : '') + (selected ? 'sel' : ''); quilt.style.cssText = 'width:' + (W + geo.gutter + geo.pad * 2) + 'px;height:' + geo.total + 'px'
-  const tile = (key, p, x, y, w, h, cls, c, lab, dotted) => {
-    used.add(key); let e = tiles.get(key)
-    if (!e) { e = document.createElement('button'); tiles.set(key, e); quilt.append(e) }
-    const t = lab || text(p, w - GAP * 2, h - GAP * 2 - (dotted ? 18 : 0))
-    e.className = 't ' + cls + (t.v ? ' v' : '') + (dotted ? ' dotted' : '') + (p && !lab && maybe(p) ? ' maybe' : '') + (p && path.has(p.id) ? ' on' : '') + (p && !lab && p.id === selected ? ' me' : '')
-    e.style.cssText = '--k:' + (c < 0 ? 'var(--paper)' : 'var(--c' + c + ')') + ';left:' + (x + GAP) + 'px;top:' + (y + GAP) + 'px;width:' + (w - GAP * 2) + 'px;height:' + (h - GAP * 2) + 'px;font-size:' + (t.s || 12) + 'px'
-    if (e._h !== t.html) e.innerHTML = e._h = t.html
-    if (lab) { e.dataset.act = 'cell'; e.dataset.id = p.id; delete e.dataset.go; e.setAttribute('aria-label', lab.aria) }
-    else { e.dataset.go = 'p/' + p.id; e.setAttribute('aria-label', p.name + (dates(p) ? ', ' + dates(p) : '')) }
+function draw(nk) {
+  k = nk; const s = scene, gd = geo.d * k, ga = geo.a * k, gap = clamp(9, gd * .17, 34), D = Math.min(gd - gap, upright ? 62 : 176), head = 24
+  const vw = tree.clientWidth, vh = tree.clientHeight, W = (upright ? s.span * ga : s.deep * gd) + 8, H = (upright ? s.deep * gd : s.span * ga) + head + 6
+  geo.cw = Math.max(vw, W); geo.ch = Math.max(vh, H); const ox = Math.max(4, (vw - W) / 2 + 4), oy = Math.max(0, (vh - H) / 2) + head
+  canvas.style.cssText = 'width:' + geo.cw + 'px;height:' + geo.ch + 'px'
+  const line = new Set(trail(s.id || last).map(p => p.id)), used = new Set()
+  for (const n of s.nodes) {
+    const A = upright ? Math.min(ga * n.room - 6, 150) : Math.min(ga * n.room - (ga < 30 ? 3 : 6), 54), d = n.d * gd + (gd - D) / 2, a = (n.a + .5) * ga - A / 2
+    Object.assign(n, upright ? { x: ox + a, y: oy + (s.deep * gd - d - D), w: A, h: D } : { x: ox + d, y: oy + a, w: D, h: A })
+    used.add(n.p.id); let e = cards.get(n.p.id); if (!e) { e = document.createElement('button'); cards.set(n.p.id, e); canvas.append(e); e.dataset.go = 'p/' + n.p.id }
+    const t = text(n.p, n.w, n.h), c = lineOf(n.p)
+    e.className = 't' + (s.id && n.rel ? ' rel' : '') + (maybe(n.p) ? ' maybe' : '') + (n.p.id === s.id ? ' me' : '') + (n.p.id === data.root ? ' root' : '') + (t.s < 11 ? ' tiny' : '')
+    e.style.cssText = '--k:' + (c < 0 ? 'var(--paper)' : 'var(--c' + c + ')') + ';left:' + n.x + 'px;top:' + n.y + 'px;width:' + n.w + 'px;height:' + n.h + 'px;font-size:' + t.s + 'px'
+    const html = t.html; if (e._h !== html) e.innerHTML = e._h = html
+    e.setAttribute('aria-label', n.p.name + (dates(n.p) ? ', ' + dates(n.p) : '') + ', ' + relation(n.p))
   }
-  for (const c of L.cells) {
-    const x = geo.gutter + geo.pad + c.x * W, w = c.w * W, n = c.rels.length, h = c.g ? geo.h : geo.base, y = geo.total - geo.below - geo.base - c.g * geo.h
-    const u = Math.min(110, w / (n + 1.6)), named = n && u >= 19, self = named ? w - n * u : w
-    tile('p' + c.p.id, c.p, x, y, self, h, c.g ? '' : 'root', c.c, null, n && !named)
-    if (named) c.rels.forEach((r, i) => tile('p' + r.id, r, x + self + i * u, y, u, h, 'rel', c.c))
-    else if (n) {
-      const fit = Math.floor((w - 6) / 8), what = n + (n > 1 ? ' relatives' : ' relative')
-      tile('d' + c.p.id, c.p, x, y + h - 26, w, 26, 'dots' + (path.has(c.p.id) ? ' on' : ''), c.c, { html: '<div>' + (n <= fit ? '<i></i>'.repeat(n) : '<b>+' + n + '</b>') + '</div>', aria: 'Show ' + what + ' of ' + c.p.name })
-    }
-    if (!c.g && c.below.length) c.below.forEach((r, i) => tile('p' + r.id, r, x + i * w / c.below.length, y + geo.base, w / c.below.length, geo.h, 'rel', 0))
+  for (const [i, e] of cards) if (!used.has(i)) { e.remove(); cards.delete(i) }
+  /* wires: every child and parent of a family meets on one shared rail between the two generations */
+  const pt = (d, a) => upright ? a.toFixed(1) + ' ' + d.toFixed(1) : d.toFixed(1) + ' ' + a.toFixed(1), dir = upright ? -1 : 1
+  const mid = n => upright ? n.x + n.w / 2 : n.y + n.h / 2, far = n => upright ? n.y : n.x + n.w, near = n => upright ? n.y + n.h : n.x
+  const arm = (d, a, rail, j) => { const r = Math.min(6, Math.abs(a - j), Math.abs(rail - d)), sd = Math.sign(rail - d), sa = Math.sign(j - a); return 'M' + pt(d, a) + 'L' + pt(rail - sd * r, a) + 'Q' + pt(rail, a) + ' ' + pt(rail, a + sa * r) + 'L' + pt(rail, j) }
+  let plainW = '', lit = '', dots = '', bars = ''; const rails = new Map()
+  for (const f of s.fams) {
+    const same = s.fams.filter(o => o !== f && o.ps.some(p => f.ps.includes(p)) || o === f), i = same.indexOf(f) - (same.length - 1) / 2
+    const rail = (Math.max(...f.ks.map(n => far(n) * dir)) + Math.min(...f.ps.map(n => near(n) * dir))) / 2 * dir + i * 5, ys = f.ps.map(mid), ks = f.ks.map(mid), j = f.ks.length === 1 ? ks[0] : ys.reduce((a, b) => a + b, 0) / ys.length
+    for (const n of f.ks) plainW += arm(far(n), mid(n), rail, j)
+    for (const n of f.ps) plainW += arm(near(n), mid(n), rail, j)
+    const c = f.ks.find(n => line.has(n.p.id)), p = f.ps.find(n => line.has(n.p.id)); if (c && p) { const m = (mid(c) + mid(p)) / 2; lit += arm(far(c), mid(c), rail, m) + arm(near(p), mid(p), rail, m) }
+    /* couples standing side by side are joined by a short bar */
+    if (f.ps.length === 2) { const [x, y] = [...f.ps].sort((a, b) => a.a - b.a), D0 = (far(x) + near(x)) / 2; if (y.a - x.a < 1.2) bars += 'M' + pt(D0, upright ? x.x + x.w : x.y + x.h) + 'L' + pt(D0, upright ? y.x : y.y) }
   }
-  for (const [key, e] of tiles) if (!used.has(key)) { e.remove(); tiles.delete(key) }
-  $('.gens')?.remove()
-  if (geo.gutter) { const e = document.createElement('div'); e.className = 'gens'; e.style.cssText = 'position:sticky;left:0;width:0;height:0;z-index:2'
-    for (let g = 1; g <= L.max; g++) out.push('<div class="gen" style="top:' + (geo.total - geo.below - geo.base - g * geo.h) + 'px;height:' + geo.h + 'px;background:linear-gradient(90deg,var(--bg) 80%,#f8f7f100)">' + (g === 1 ? 'Parents' : (g > 2 ? (greats(g - 2)[0].toUpperCase() + greats(g - 2).slice(1)) : '') + (g > 2 ? 'grandparents' : 'Grandparents')) + '</div>')
-    e.innerHTML = out.join(''); quilt.prepend(e) }
+  if (s.id) for (const n of s.nodes) {
+    const more = (d, sgn) => { plainW += 'M' + pt(d, mid(n)) + 'L' + pt(d + sgn * dir * 6, mid(n)); const [x, y] = pt(d + sgn * dir * 8, mid(n)).split(' '); dots += '<circle cx="' + x + '" cy="' + y + '" r="2.5"/>' }
+    if (!(n.rel && n.d + s.d0 <= 0) && (get(n.p.father) || get(n.p.mother)) && !s.at.has(n.p.father) && !s.at.has(n.p.mother)) more(far(n), 1)
+    if (n.p.id !== s.id && kidsOf(n.p.id).some(c => !s.at.has(c.id)) && !kidsOf(n.p.id).some(c => s.at.has(c.id))) more(near(n), -1)
+  }
+  wires.setAttribute('width', geo.cw); wires.setAttribute('height', geo.ch); wires.innerHTML = '<path d="' + plainW + '"/><path class="lit" d="' + lit + '"/><path class="bar" d="' + bars + '"/>' + dots
+  let hd = $('.heads', canvas); if (!hd) { hd = document.createElement('div'); hd.className = 'heads'; canvas.prepend(hd) }
+  hd.hidden = upright; hd.innerHTML = s.heads.map((t, i) => { const small = t.replace(/^Great-grand.*/, '1× great').replace(/-grand(parents|children)$/, '').replace('Grandparents', gd < 80 ? 'Grand' : 'Grandparents'); return '<span style="left:' + (ox + i * gd) + 'px;width:' + gd + 'px">' + (gd < 125 ? small : t) + '</span>' }).join('')
   drawTools()
 }
-const treeHelp = () => toast('Tap anyone to zoom in and see their family, records and story. Parents sit above their children. Paler tiles and dots are brothers, sisters and cousins. Striped means not yet proved.', btn('Got it', 'gotIt'), 0)
-function drawTools() { const zoomed = view === 'tree' && k > 1.05; $('.brand').hidden = zoomed; $('.fit').hidden = !zoomed
+const treeHelp = () => toast('Follow the lines back in time from parent to parent. Tap anyone to zoom in to their own family, then tap from person to person. Striped cards are not yet proved.', btn('Got it', 'gotIt'), 0)
+function drawTools() { const zoomed = view === 'tree' && (k > 1.05 || selected); $('.brand').hidden = zoomed; $('.fit').hidden = !zoomed
   tools.innerHTML = (view === 'tree' && data.people.length ? btn('−', 'zoomOut', '', 'icon" aria-label="Zoom out') + btn('+', 'zoomIn', '', 'icon" aria-label="Zoom in') : '') + btn('<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="6.5"/><path d="M16 16l4.5 4.5"/></svg>', 'search', '', 'icon" aria-label="Search people') }
-/* Zooming only stretches the width, so all generations stay in view and names get more room. */
-const maxK = () => clamp(2, 150 / (geo.w * Math.min(...L.cells.map(c => c.w))), 60)
-function zoomTo(nk, ax = tree.clientWidth / 2, move) {
-  nk = clamp(1, nk, maxK()); const o = geo.gutter + geo.pad, at = (tree.scrollLeft + ax - o) / (geo.w * k)
-  draw(nk, move); tree.scrollTo({ left: at * geo.w * k + o - ax, behavior: 'instant' })
-}
-function reveal(id) {
-  const w = L.where.get(id); if (!w) return draw(k, 1)
-  const c = w.cell, n = c.rels.length, rel = w.kind !== 'direct', vis = tree.clientWidth - geo.gutter
-  const want = c.g === 0 ? vis : Math.max(Math.min(vis * .9, 190), n ? (n + 1.6) * (rel ? 48 : 34) : 0), from = tree.scrollLeft
-  draw(clamp(1, want / (geo.w * c.w), 90), 1)
-  const e = tiles.get('p' + id), x = parseFloat(e?.style.left || 0), wd = parseFloat(e?.style.width || 0), y = parseFloat(e?.style.top || 0)
-  tree.scrollTo({ left: x + wd / 2 - geo.gutter - vis / 2, top: y + geo.h / 2 - tree.clientHeight / 2, behavior: 'instant' })
+/* Zoom about a point. Zooming out past a person's family returns to the whole tree. */
+const maxK = () => Math.max(1.5, 200 / geo.d, 62 / geo.a), minK = () => scene.id ? .55 : 1
+function zoomTo(nk, ax = tree.clientWidth / 2, ay = tree.clientHeight / 2) {
+  if (scene.id && nk < minK() * .92) return act.fit()
+  nk = clamp(minK(), nk, maxK()); if (nk === k) return
+  const fx = (tree.scrollLeft + ax) / geo.cw, fy = (tree.scrollTop + ay) / geo.ch; draw(nk); tree.scrollTo({ left: fx * geo.cw - ax, top: fy * geo.ch - ay, behavior: 'instant' })
 }
 function gestures() {
   let pinch = 0, drag = null, raf
-  const dist = t => Math.hypot(t[0].clientX - t[1].clientX, t[0].clientY - t[1].clientY)
+  const dist = t => Math.hypot(t[0].clientX - t[1].clientX, t[0].clientY - t[1].clientY), box = () => tree.getBoundingClientRect()
   tree.addEventListener('touchstart', e => { if (e.touches.length === 2) pinch = { d: dist(e.touches), k } }, { passive: true })
-  tree.addEventListener('touchmove', e => { if (e.touches.length !== 2 || !pinch) return; e.preventDefault(); const t = e.touches, d = dist(t), x = (t[0].clientX + t[1].clientX) / 2; cancelAnimationFrame(raf); raf = requestAnimationFrame(() => zoomTo(pinch.k * d / pinch.d, x)) }, { passive: false })
+  tree.addEventListener('touchmove', e => { if (e.touches.length !== 2 || !pinch) return; e.preventDefault(); const t = e.touches, d = dist(t), b = box(), x = (t[0].clientX + t[1].clientX) / 2 - b.left, y = (t[0].clientY + t[1].clientY) / 2 - b.top; cancelAnimationFrame(raf); raf = requestAnimationFrame(() => { if (!pinch) return; const s = scene; zoomTo(pinch.k * d / pinch.d, x, y); if (s !== scene) pinch = 0 }) }, { passive: false })
   tree.addEventListener('touchend', e => { if (e.touches.length < 2) pinch = 0 })
-  tree.addEventListener('wheel', e => { if (!e.ctrlKey && !e.metaKey) { if (!e.deltaX && tree.scrollHeight <= tree.clientHeight + 1) { tree.scrollLeft += e.deltaY; e.preventDefault() } return } e.preventDefault(); zoomTo(k * Math.exp(-e.deltaY * .006), e.clientX - tree.getBoundingClientRect().left) }, { passive: false })
-  tree.addEventListener('pointerdown', e => { if (e.pointerType === 'mouse' && e.button === 0) drag = { x: e.clientX, l: tree.scrollLeft, m: 0 } })
-  tree.addEventListener('pointermove', e => { if (!drag || !e.buttons) return drag = null; const d = e.clientX - drag.x; if (Math.abs(d) > 5) drag.m = 1; if (drag.m) tree.scrollLeft = drag.l - d })
+  tree.addEventListener('wheel', e => { if (!e.ctrlKey && !e.metaKey) return; e.preventDefault(); const b = box(); zoomTo(k * Math.exp(-e.deltaY * .006), e.clientX - b.left, e.clientY - b.top) }, { passive: false })
+  tree.addEventListener('pointerdown', e => { if (e.pointerType === 'mouse' && e.button === 0) drag = { x: e.clientX, y: e.clientY, l: tree.scrollLeft, t: tree.scrollTop, m: 0 } })
+  tree.addEventListener('pointermove', e => { if (!drag || !e.buttons) return drag = null; const x = e.clientX - drag.x, y = e.clientY - drag.y; if (Math.hypot(x, y) > 5) drag.m = 1; if (drag.m) { tree.scrollLeft = drag.l - x; tree.scrollTop = drag.t - y } })
   tree.addEventListener('click', e => { if (drag?.m) { e.stopPropagation(); e.preventDefault() } drag = null }, true)
 }
 document.addEventListener('gesturestart', e => e.preventDefault())
@@ -238,7 +330,7 @@ function person(id) {
   const docs = data.docs.filter(d => d.person === id).sort(byDate), life = events().filter(e => e.person === id), full = sheet.classList.contains('full')
   const fact = (t, a) => a.some(Boolean) ? '<div><dt>' + t + '</dt><dd>' + esc(a.filter(Boolean).join(', ')) + '</dd></div>' : ''
   const block = (t, body) => body ? '<section><h3>' + t + '</h3>' + body + '</section>' : '', fold = (t, s) => s ? '<details><summary>' + t + '</summary><div class="body">' + s + '</div></details>' : ''
-  sheet.innerHTML = '<div class="grab"><div><h2>' + esc(p.name) + '</h2>' + btn('×', 'close', '', 'icon close" aria-label="Close') + '</div></div><div class="scroll"><span class="kin">' + esc(relation(p)) + '</span><dl class="facts">' + (p.maiden ? fact('Née', [p.maiden]) : '') + fact('Born', [p.birth, p.place]) + fact('Died', [p.death, p.deathPlace]) + '</dl>'
+  sheet.innerHTML = '<div class="grab"><div><h2>' + esc(p.name) + '<small>' + esc([relation(p), dates(p)].filter(Boolean).join(' · ')) + '</small></h2>' + btn('×', 'close', '', 'icon close" aria-label="Close') + '</div>' + btn([docs.length && docs.length + (docs.length > 1 ? ' records' : ' record'), p.story && 'story', 'family and details'].filter(Boolean).join(', ').replace(/^./, c => c.toUpperCase()) + ' ↑', 'more', '', 'btn dark more') + '</div><div class="scroll"><dl class="facts">' + (p.maiden ? fact('Née', [p.maiden]) : '') + fact('Born', [p.birth, p.place]) + fact('Died', [p.death, p.deathPlace]) + '</dl>'
     + (p.confidence ? '<span class="conf' + (maybe(p) ? ' maybe' : '') + '">' + esc(p.confidence) + '</span>' : '')
     + block('Family', '<div class="fam">' + group('Parents', par, 'two') + group(partners.length > 1 ? 'Partners' : 'Partner', partners) + group('Children', kids.sort(born)) + group('Brothers and sisters', sibs.sort(born)) + '</div>' + (par.length + kids.length + sibs.length ? '' : '<p class="soft">No relatives recorded yet.</p>'))
     + block('Records <small>' + (docs.length || '') + '</small>', docs.length ? '<div class="strip">' + docs.map(d => docCard(d)).join('') + '</div>' : '')
@@ -380,11 +472,12 @@ const sample = () => { const n = ['Alex Reed', 'James Reed', 'Ruth Lane', 'Henry
 const remove = async (what, f, h) => { if (confirm('Remove this ' + what + '?')) { f(); await after(h) } }
 const act = {
   gotIt() { toastBox.hidden = true; try { localStorage.tip = 1 } catch {} }, help() { dlg.close(); go('tree'); treeHelp() },
-  menu() { modal('Family Tree', '<p class="soft">' + data.people.length + ' people · ' + data.docs.length + ' records' + (example ? '. This example is fictional.' : edited ? '. Your edits are saved on this device only.' : '') + '</p><div style="display:grid;gap:8px">' + btn('How to read the tree', 'help') + btn('Printable summary', 'summary') + btn('Add a person', 'edit', 0) + btn('Download a backup', 'backup') + (edited && window.latest && !example ? btn('Undo all my edits', 'useLatest') : '') + (hosted?.enc ? btn('Lock on this device', 'lock') : '') + btn(example ? 'Leave the example' : 'Open a fictional example', 'example') + '</div>' + (example ? '' : '<label>Restore a backup<input type="file" accept=".json" id="restore"></label>')); const r = $('#restore'); if (r) r.onchange = () => r.files[0] && restore(r.files[0]) },
+  menu() { modal('Family Tree', '<p class="soft">' + data.people.length + ' people · ' + data.docs.length + ' records' + (example ? '. This example is fictional.' : edited ? '. Your edits are saved on this device only.' : '') + '</p><div style="display:grid;gap:8px">' + btn('How to read the tree', 'help') + (innerHeight > 500 ? btn(upright ? 'Show ancestors to the right' : 'Show ancestors at the top', 'turnTree') : '') + btn('Printable summary', 'summary') + btn('Add a person', 'edit', 0) + btn('Download a backup', 'backup') + (edited && window.latest && !example ? btn('Undo all my edits', 'useLatest') : '') + (hosted?.enc ? btn('Lock on this device', 'lock') : '') + btn(example ? 'Leave the example' : 'Open a fictional example', 'example') + '</div>' + (example ? '' : '<label>Restore a backup<input type="file" accept=".json" id="restore"></label>')); const r = $('#restore'); if (r) r.onchange = () => r.files[0] && restore(r.files[0]) },
   search() { query = ''; line = -1; go('people'); setTimeout(() => $('#q')?.focus(), 60) },
-  fit() { selected = 0; go('tree'); draw(1, 1); tree.scrollTo(0, 0) },
-  zoomIn() { zoomTo(k * 1.7, undefined, 1) }, zoomOut() { zoomTo(k / 1.7, undefined, 1) },
-  cell(id) { reveal(id) }, close() { go('tree') },
+  fit() { if (selected) go('tree'); else stage(0, 1) },
+  zoomIn() { zoomTo(k * 1.5) }, zoomOut() { zoomTo(k / 1.5) },
+  turnTree() { upright = !upright; try { localStorage.upright = upright ? 1 : '' } catch {} dlg.close(); if (view === 'tree') stage(selected, 1); else go('tree') },
+  more() { sheet.classList.add('full') }, close() { go('tree') },
   closeDoc() { const d = data.docs.find(x => '#d/' + x.id === location.hash); history.state?.in ? history.back() : go(d ? 'p/' + d.person : 'tree') }, closeModal() { dlg.close() }, turn(id) { history.replaceState(history.state, '', '#d/' + id); record(id) },
   line(id) { line = id; redraw() }, kind(id) { kind = id; redraw() }, print() { window.print() }, summary() { dlg.close(); go('summary') },
   edit(id) { editPerson(id) }, addFather(id) { editPerson(0, 'father', id) }, addMother(id) { editPerson(0, 'mother', id) }, addChild(id) { editPerson(0, 'child', id) },
@@ -412,10 +505,10 @@ function route() {
   if (h === 'd') { if (!view) show('tree'); return record(+id) }
   if (dlg.open) dlg.close()
   if (h === 'p' && get(id)) {
-    const was = selected; show('tree'); selected = +id; person(+id); tree.style.bottom = wide() ? '' : 'var(--peek)'; if (wide() && !was) measure(); if (was !== selected || !tree.scrollLeft) reveal(+id); return
+    const same = view === 'tree' && scene?.id === +id; selected = +id; const fresh = view !== 'tree'; person(+id); show('tree'); if (!same && !fresh) stage(+id, 1); return
   }
-  const had = selected; closeSheet(); show(views[h] ? h : 'tree')
-  if (view === 'tree' && had && tree) { tree.style.bottom = ''; const mid = (tree.scrollLeft + tree.clientWidth / 2) / quilt.offsetWidth; measure(); draw(k, 1); tree.scrollLeft = mid * quilt.offsetWidth - tree.clientWidth / 2 }
+  const had = selected; closeSheet(); const fresh = view !== 'tree'; show(views[h] ? h : 'tree')
+  if (view === 'tree' && had && !fresh && tree) stage(0, 1)
 }
 document.addEventListener('click', e => { const b = e.target.closest('[data-go],[data-act]'); if (!b) return; if (b.dataset.go) return go(b.dataset.go); const id = b.dataset.id; act[b.dataset.act](id === '' || isNaN(id) ? id : +id) })
 dlg.addEventListener('cancel', e => { if (dlg.className === 'view') { e.preventDefault(); act.closeDoc() } })
@@ -427,5 +520,5 @@ document.addEventListener('keydown', e => {
 })
 addEventListener('hashchange', route)
 let sized = innerWidth, later
-addEventListener('resize', () => { clearTimeout(later); later = setTimeout(() => { if (view === 'tree' && tree && data.people.length) { if (innerWidth === sized && !wide() && selected) return; sized = innerWidth; measure(); draw(k); if (selected) reveal(selected) } else if (view === 'map') map() }, 150) })
+addEventListener('resize', () => { clearTimeout(later); later = setTimeout(() => { if (view === 'tree' && tree && data.people.length) { if (innerWidth === sized && !wide() && selected) return; sized = innerWidth; stage(selected) } else if (view === 'map') map() }, 150) })
 boot().catch(e => { console.error(e); main.innerHTML = '<div class="empty"><h1>The tree could not load</h1><p class="soft">Check your connection and reload the page.</p></div>' })
