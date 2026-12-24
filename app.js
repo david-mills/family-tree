@@ -107,6 +107,7 @@ function layout() {
   for (const x of kids(root.id)) add(x, cells[0], 'desc', 1)
   while (todo.length) {
     const p = todo.shift(), w = where.get(p.id)
+    for (const o of wedTo(p)) add(o, w.cell, 'partner', w.n)
     for (const x of kids(p.id)) {
       for (const o of [get(x.father), get(x.mother)]) if (o && o !== p) add(o, w.cell, 'partner', w.n)
       if (w.kind === 'desc') add(x, w.cell, 'desc', w.n + 1); else add(x, w.cell.child || w.cell, 'cousin', w.n + 1)
@@ -136,7 +137,9 @@ const maybe = p => /probable|possible/i.test(p.confidence || '')
    Depth (d) counts generations back; across (a) is the position within a generation. */
 let tree, canvas, wires, cards = new Map(), scene, geo = {}, upright = (() => { try { return !!localStorage.upright } catch {} })(), last = 0
 const kidsOf = id => data.people.filter(x => x.father === id || x.mother === id)
-const matesOf = p => [...new Set(kidsOf(p.id).flatMap(x => [x.father, x.mother]))].map(get).filter(x => x && x !== p)
+/* A husband or wife is known either from a shared child or, for couples with no children recorded, from a partner link. */
+const wedTo = p => data.people.filter(x => x.partner === p.id || p.partner && x.id === p.partner)
+const matesOf = p => [...new Set([...kidsOf(p.id).flatMap(x => [x.father, x.mother]).map(get), ...wedTo(p)])].filter(x => x && x !== p)
 const byBirth = (a, b) => (year(a.birth) || 9999) - (year(b.birth) || 9999)
 const sibsOf = p => data.people.filter(x => x !== p && (p.father && x.father === p.father || p.mother && x.mother === p.mother)).sort(byBirth)
 
@@ -324,7 +327,7 @@ function events() {
 }
 function person(id) {
   const p = get(id); if (!p) return go('tree')
-  const kids = data.people.filter(x => x.father === id || x.mother === id), partners = [...new Set(kids.flatMap(x => [x.father, x.mother]))].map(get).filter(x => x && x !== p)
+  const kids = data.people.filter(x => x.father === id || x.mother === id), partners = matesOf(p)
   const sibs = data.people.filter(x => x !== p && (p.father && x.father === p.father || p.mother && x.mother === p.mother)), par = [get(p.father), get(p.mother)].filter(Boolean)
   const born = (a, b) => (year(a.birth) || 9999) - (year(b.birth) || 9999), group = (t, l, cls = '') => l.length ? '<small>' + t + '</small><div class="' + cls + '">' + l.map(x => chip(x)).join('') + '</div>' : ''
   const docs = data.docs.filter(d => d.person === id).sort(byDate), life = events().filter(e => e.person === id), full = sheet.classList.contains('full')
