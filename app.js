@@ -311,9 +311,10 @@ function summary() {
 /* ---------- map (its libraries load only when needed) ---------- */
 const coords = { bristol: [-2.5879, 51.4545], cardiff: [-3.1791, 51.4816], aberystwyth: [-4.0829, 52.4153], bath: [-2.359, 51.381], london: [-.128, 51.507], swansea: [-3.94, 51.62], newport: [-2.998, 51.588] }
 const script = f => new Promise((ok, no) => { const s = document.createElement('script'); s.src = f; s.onload = ok; s.onerror = no; document.head.append(s) })
+let mapLibs = 0 // one shared load, however often the map is opened or resized
 async function map() {
   main.innerHTML = '<div id="map"><p style="padding:90px 20px">Loading the map…</p></div>'
-  try { if (!window.d3) for (const f of ['d3.min.js', 'topojson-client.min.js', 'world.js']) await script(f) } catch { return main.innerHTML = '<div class="empty"><p>The map could not load. Check your connection and try again.</p></div>' }
+  try { if (!window.d3 || mapLibs) await (mapLibs ||= (async () => { for (const f of ['d3.min.js', 'topojson-client.min.js', 'world.js']) await script(f) })()) } catch { mapLibs = 0; return main.innerHTML = '<div class="empty"><p>The map could not load. Check your connection and try again.</p></div>' }
   if (view !== 'map') return
   const groups = new Map(); for (const e of events().filter(e => e.place)) { const n = e.place.trim(), pos = e.lon && e.lat ? [+e.lon, +e.lat] : data.places[n] ? data.places[n].split(',').map(Number) : coords[n.split(',')[0].trim().toLowerCase()]; if (!pos) continue; const key = pos.join(); if (!groups.has(key)) groups.set(key, { n, pos, items: [] }); groups.get(key).items.push(e) }
   $('#map').innerHTML = '<svg></svg>'; const w = innerWidth, h = innerHeight, s = d3.select('#map svg'), g = s.append('g'), proj = d3.geoMercator(), all = [...groups.values()].sort((a, b) => b.items.length - a.items.length)
