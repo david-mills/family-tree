@@ -196,7 +196,8 @@ function compose(id) {
   const heads = Array.from({ length: Math.max(...nodes.map(n => n.d)) + 1 }, (_, i) => {
     const g = i + d0; return { '-1': 'Children', '-2': 'Grandchildren', 0: '', 1: 'Parents', 2: 'Grandparents', 3: 'Great-grandparents' }[g] ?? (g > 0 ? g - 2 + '× great-grandparents' : (g < -3 ? -g - 2 + '× great' : 'Great') + '-grandchildren')
   })
-  return { id, nodes, at, fams: [...fams.values()], heads, d0, deep: heads.length, span }
+  const pairs = []; for (const n of nodes) for (const o of wedTo(n.p)) { const m = at.get(o.id); if (m && m.d === n.d && n.a < m.a) pairs.push([n, m]) }
+  return { id, nodes, at, fams: [...fams.values()], pairs, heads, d0, deep: heads.length, span }
 }
 /* The line of descent from the home person to someone, one parent at a time. */
 function trail(id) {
@@ -271,15 +272,17 @@ function draw(nk) {
   const mid = n => upright ? n.x + n.w / 2 : n.y + n.h / 2, far = n => upright ? n.y : n.x + n.w, near = n => upright ? n.y + n.h : n.x
   const arm = (d, a, rail, j) => { const r = Math.min(6, Math.abs(a - j), Math.abs(rail - d)), sd = Math.sign(rail - d), sa = Math.sign(j - a); return 'M' + pt(d, a) + 'L' + pt(rail - sd * r, a) + 'Q' + pt(rail, a) + ' ' + pt(rail, a + sa * r) + 'L' + pt(rail, j) }
   let plainW = '', lit = '', dots = '', bars = ''; const rails = new Map()
+  /* couples standing side by side are joined by a short bar */
+  const bar = (one, two) => { const [x, y] = [one, two].sort((a, b) => a.a - b.a), D0 = (far(x) + near(x)) / 2; if (y.a - x.a < 1.2) bars += 'M' + pt(D0, upright ? x.x + x.w : x.y + x.h) + 'L' + pt(D0, upright ? y.x : y.y) }
   for (const f of s.fams) {
     const same = s.fams.filter(o => o !== f && o.ps.some(p => f.ps.includes(p)) || o === f), i = same.indexOf(f) - (same.length - 1) / 2
     const rail = (Math.max(...f.ks.map(n => far(n) * dir)) + Math.min(...f.ps.map(n => near(n) * dir))) / 2 * dir + i * 5, ys = f.ps.map(mid), ks = f.ks.map(mid), j = f.ks.length === 1 ? ks[0] : ys.reduce((a, b) => a + b, 0) / ys.length
     for (const n of f.ks) plainW += arm(far(n), mid(n), rail, j)
     for (const n of f.ps) plainW += arm(near(n), mid(n), rail, j)
     const c = f.ks.find(n => line.has(n.p.id)), p = f.ps.find(n => line.has(n.p.id)); if (c && p) { const m = (mid(c) + mid(p)) / 2; lit += arm(far(c), mid(c), rail, m) + arm(near(p), mid(p), rail, m) }
-    /* couples standing side by side are joined by a short bar */
-    if (f.ps.length === 2) { const [x, y] = [...f.ps].sort((a, b) => a.a - b.a), D0 = (far(x) + near(x)) / 2; if (y.a - x.a < 1.2) bars += 'M' + pt(D0, upright ? x.x + x.w : x.y + x.h) + 'L' + pt(D0, upright ? y.x : y.y) }
+    if (f.ps.length === 2) bar(f.ps[0], f.ps[1])
   }
+  for (const [x, y] of s.pairs) bar(x, y)
   if (s.id) for (const n of s.nodes) {
     const more = (d, sgn) => { plainW += 'M' + pt(d, mid(n)) + 'L' + pt(d + sgn * dir * 6, mid(n)); const [x, y] = pt(d + sgn * dir * 8, mid(n)).split(' '); dots += '<circle cx="' + x + '" cy="' + y + '" r="2.5"/>' }
     if (!(n.rel && n.d + s.d0 <= 0) && (get(n.p.father) || get(n.p.mother)) && !s.at.has(n.p.father) && !s.at.has(n.p.mother)) more(far(n), 1)
