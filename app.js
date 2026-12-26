@@ -105,6 +105,7 @@ function layout() {
   let todo = []
   for (const cell of [...cells]) { const { father: f, mother: m, id } = cell.p; for (const s of [...(f ? kids(f) : []), ...(m ? kids(m) : [])]) if (s.id !== id) add(s, cell, 'sib') }
   for (const x of kids(root.id)) add(x, cells[0], 'desc', 1)
+  for (const cell of cells) if (cell.g) for (const o of wedTo(cell.p)) add(o, cell, 'partner') // an ancestor's other husband or wife
   while (todo.length) {
     const p = todo.shift(), w = where.get(p.id)
     for (const o of wedTo(p)) add(o, w.cell, 'partner', w.n)
@@ -125,7 +126,7 @@ function relation(p) {
   if (p === root) return 'The home person'
   if (w.kind === 'direct') { const r = w.cell.child.p.mother === p.id ? 'mother' : 'father'; return of + (g > 1 ? greats(g - 2) + 'grand' : '') + r }
   if (w.kind === 'sib') return of + (g === 0 ? pick('sister', 'brother', 'brother or sister') : greats(g - 1) + pick('aunt', 'uncle', 'aunt or uncle'))
-  if (w.kind === 'cousin') { const r = g + 1 - w.n; return g === 0 && w.n === 1 && L.where.get((get(p.father) || get(p.mother)).id)?.cell.g === 0 ? of + pick('niece', 'nephew', 'niece or nephew') : of + 'cousin' + (r > 0 ? ', ' + ['', 'once', 'twice'][r] + (r > 2 ? r + ' times' : '') + ' removed' : '') }
+  if (w.kind === 'cousin') { const r = g + 1 - w.n; return g === 0 && w.n === 1 && L.where.get((get(p.father) || get(p.mother)).id)?.cell.g === 0 ? of + pick('niece', 'nephew', 'niece or nephew') : of + 'cousin' + (r > 0 ? ', ' + (['', 'once', 'twice'][r] || r + ' times') + ' removed' : '') }
   if (w.kind === 'desc') return of + (w.n > 1 ? greats(w.n - 2) + 'grand' : '') + pick('daughter', 'son', 'child')
   return 'Married into the family'
 }
@@ -203,7 +204,7 @@ function compose(id) {
 function trail(id) {
   const w = L.where.get(id); if (!w) return []; const out = []
   if (w.kind === 'direct') for (let c = w.cell; c; c = c.child) out.unshift(c.p)
-  else if (w.kind === 'sib' && w.cell.up.length) for (let c = w.cell.up[0]; c; c = c.child) out.unshift(c.p)
+  else if (w.kind === 'sib' && w.cell.up.length) for (let c = w.cell.up.find(u => u.p.id === get(id).father || u.p.id === get(id).mother) || w.cell.up[0]; c; c = c.child) out.unshift(c.p)
   else for (let c = w.cell; c; c = c.child) out.unshift(c.p)
   if (w.kind !== 'direct') out.push(get(id)); return out
 }
@@ -337,7 +338,7 @@ function person(id) {
   const fact = (t, a) => a.some(Boolean) ? '<div><dt>' + t + '</dt><dd>' + esc(a.filter(Boolean).join(', ')) + '</dd></div>' : ''
   const block = (t, body) => body ? '<section><h3>' + t + '</h3>' + body + '</section>' : '', fold = (t, s) => s ? '<details><summary>' + t + '</summary><div class="body">' + s + '</div></details>' : ''
   sheet.innerHTML = '<div class="grab"><div><h2>' + esc(p.name) + '<small>' + esc([relation(p), dates(p)].filter(Boolean).join(' · ')) + '</small></h2>' + btn('×', 'close', '', 'icon close" aria-label="Close') + '</div>' + btn([docs.length && docs.length + (docs.length > 1 ? ' records' : ' record'), p.story && 'story', 'family and details'].filter(Boolean).join(', ').replace(/^./, c => c.toUpperCase()) + ' ↑', 'more', '', 'btn dark more') + '</div><div class="scroll"><dl class="facts">' + (p.maiden ? fact('Née', [p.maiden]) : '') + fact('Born', [p.birth, p.place]) + fact('Died', [p.death, p.deathPlace]) + '</dl>'
-    + (p.confidence ? '<span class="conf' + (maybe(p) ? ' maybe' : '') + '">' + esc(p.confidence) + '</span>' : '')
+    + (p.confidence ? '<span class="conf' + (maybe(p) ? ' maybe' : '') + '">' + esc(p.confidence === 'Confirmed by records' && p.source && !p.source.includes('http') ? 'Confirmed by the family' : p.confidence) + '</span>' : '')
     + block('Family', '<div class="fam">' + group('Parents', par, 'two') + group(partners.length > 1 ? 'Partners' : 'Partner', partners) + group('Children', kids.sort(born)) + group('Brothers and sisters', sibs.sort(born)) + '</div>' + (par.length + kids.length + sibs.length ? '' : '<p class="soft">No relatives recorded yet.</p>'))
     + block('Records <small>' + (docs.length || '') + '</small>', docs.length ? '<div class="strip">' + docs.map(d => docCard(d)).join('') + '</div>' : '')
     + block('Story', p.story ? '<p class="prose">' + esc(p.story) + '</p>' : '')
