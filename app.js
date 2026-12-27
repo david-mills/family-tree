@@ -7,25 +7,29 @@ const year = s => String(s || '').match(/\d{4}/)?.[0] || ''
 const uid = () => Math.floor(Math.random() * 1e14) + 1000
 const wideQuery = matchMedia('(min-width:860px), (min-width:640px) and (max-height:500px)'), wide = () => wideQuery.matches
 const clamp = (a, x, b) => Math.max(a, Math.min(x, b))
-const blank = () => ({ people: [], docs: [], events: [], places: {}, root: 0 })
+const blank = () => ({ people: [], docs: [], events: [], highlights: [], places: {}, root: 0 })
 const get = id => byId.get(+id)
 const dates = p => { const b = year(p.birth), d = year(p.death); return b && d ? b + '–' + d : b ? 'b. ' + b : d ? 'd. ' + d : '' }
 const plain = n => n.replace(/ \(.*?\)/g, '')
 const short = n => { const w = plain(n).split(' '); return w.length > 2 ? w[0] + ' ' + w.at(-1) : w.join(' ') }
+const first = p => plain(p.name).split(' ')[0]
 const link = s => esc(s).replace(/https?:\/\/[^\s]+?(?=[.,;)]?(\s|$))/g, u => { let h = u; try { h = new URL(u.replaceAll('&#38;', '&')).hostname.replace('www.', '') } catch {} return '<a target="_blank" rel="noreferrer" href="' + u + '">' + h + ' ↗</a>' })
 const btn = (label, act, id = '', cls = 'btn') => '<button class="' + cls + '" data-act="' + act + '" data-id="' + id + '">' + label + '</button>'
 const svg = d => '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="' + d + '"/></svg>'
 
 /* ---------- state ---------- */
 let db, data = blank(), byId = new Map(), base = '', example = false, edited = false
-let view = '', selected = 0, k = 1, line = -1, kind = '', query = '', scrolls = {}, L
+let view = '', selected = 0, k = 1, line = -1, kind = '', query = '', scrolls = {}, L, Life = new Map()
+/* People open on the timeline ('t') or in the tree ('p'), whichever was used last. */
+let stay = 't'
+const homeView = () => data.people.length && stay === 't' ? 'timeline' : 'tree'
 const store = window.seed ? 'mills' : 'archive'
 
 /* ---------- loading, passphrase and storage ---------- */
 let hosted = null, cryptoKey = null
 /* A family link ends in #open/<passphrase>. Browsers never send that part to the server; it is removed from the address at once. */
 const invite = location.hash.startsWith('#open/') ? decodeURIComponent(location.hash.slice(6)) : ''
-if (invite) history.replaceState(null, '', '#tree')
+if (invite) history.replaceState(null, '', '#timeline')
 const idb = (mode, f) => new Promise((ok, no) => { if (!db) return ok(); const t = db.transaction('trees', mode), r = f(t.objectStore('trees')); t.oncomplete = () => ok(r?.result); t.onabort = t.onerror = () => no(t.error) })
 const open = async buf => crypto.subtle.decrypt({ name: 'AES-GCM', iv: buf.slice(0, 12) }, cryptoKey, buf.slice(12))
 const grab = async path => { const r = await fetch('data/' + path + '?v=' + hosted.v); if (!r.ok) throw Error(path); return r }
@@ -66,13 +70,13 @@ async function boot() {
   }
   const mine = await idb('readonly', s => s.get(store)), saved = mine?.data || (mine?.people && mine)
   edited = !!saved; use(saved || latest || blank())
-  if (!location.hash) history.replaceState(null, '', '#tree')
+  if (!location.hash) history.replaceState(null, '', '#' + homeView())
   route()
   if (saved && latest && mine.base !== base) toast('A newer version of this tree is available. You have your own edits on this device.', btn('Use the new version', 'useLatest') + btn('Keep my edits', 'keepMine'), 0)
-  else if (data.people.length && view === 'tree' && !selected) try { if (!localStorage.tip) treeHelp() } catch {}
+  else if (data.people.length && !selected && !tour) try { if (view === 'tree' && !localStorage.tip) treeHelp(); else if (view === 'timeline' && !localStorage.tipTime) timeHelp() } catch {}
   window.latest = latest
 }
-function use(d) { data = d; data.places ||= {}; byId = new Map(data.people.map(p => [p.id, p])); L = layout() }
+function use(d) { data = d; data.places ||= {}; data.highlights ||= []; byId = new Map(data.people.map(p => [p.id, p])); L = layout(); Life = lives() }
 async function save() {
   use(data); if (example) return
   try { await idb('readwrite', s => s.put({ base, data }, store)); edited = true } catch { alert('Could not save. Export a backup before leaving.') }
@@ -121,7 +125,7 @@ const lineOf = p => L.where.get(p.id)?.cell.c ?? -1
 const colour = p => { const c = lineOf(p); return c < 0 ? '#fffefa' : 'var(--c' + c + ')' }
 const greats = n => n <= 0 ? '' : n === 1 ? 'great-' : n + '× great-'
 function relation(p) {
-  const w = L.where.get(p.id), root = get(data.root); if (!w) return ''
+  const w = L.where.get(p.id), root = get(data.root); if (!w) return inLaw(p)
   const g = w.cell.g, of = root.name.split(' ')[0] + '’s ', f = p.sex === 'F', m = p.sex === 'M', pick = (a, b, c) => f ? a : m ? b : c
   if (p === root) return 'The home person'
   if (w.kind === 'direct') { const r = w.cell.child.p.mother === p.id ? 'mother' : 'father'; return of + (g > 1 ? greats(g - 2) + 'grand' : '') + r }
@@ -129,6 +133,16 @@ function relation(p) {
   if (w.kind === 'cousin') { const r = g + 1 - w.n; return g === 0 && w.n === 1 && L.where.get((get(p.father) || get(p.mother)).id)?.cell.g === 0 ? of + pick('niece', 'nephew', 'niece or nephew') : of + 'cousin' + (r > 0 ? ', ' + (['', 'once', 'twice'][r] || r + ' times') + ' removed' : '') }
   if (w.kind === 'desc') return of + (w.n > 1 ? greats(w.n - 2) + 'grand' : '') + pick('daughter', 'son', 'child')
   return 'Married into the family'
+}
+/* Someone related only through a marriage is named from the nearest person who is in the family. */
+function inLaw(p) {
+  const pick = (a, b, c) => p.sex === 'F' ? a : p.sex === 'M' ? b : c, kin = x => x && L.where.has(x.id), has = x => kin(x) || x && matesOf(x).some(kin), of = x => first(x) + '’s '
+  const mate = matesOf(p).find(kin); if (mate) return of(mate) + (wedding(p, mate) ? pick('wife', 'husband', 'partner') : 'partner')
+  const kid = kidsOf(p.id).find(has); if (kid) return of(kid) + pick('mother', 'father', 'parent')
+  const sib = sibsOf(p).find(has); if (sib) return of(sib) + pick('sister', 'brother', 'brother or sister')
+  const grand = kidsOf(p.id).flatMap(x => kidsOf(x.id)).find(has); if (grand) return of(grand) + pick('grandmother', 'grandfather', 'grandparent')
+  const niece = sibsOf(p).flatMap(x => kidsOf(x.id)).find(has); if (niece) return of(niece) + pick('aunt', 'uncle', 'aunt or uncle')
+  const aunt = [get(p.father), get(p.mother)].flatMap(x => x ? sibsOf(x) : []).find(has); return aunt ? of(aunt) + pick('niece', 'nephew', 'niece or nephew') : ''
 }
 const maybe = p => /probable|possible/i.test(p.confidence || '')
 
@@ -295,8 +309,9 @@ function draw(nk) {
   drawTools()
 }
 const treeHelp = () => toast('Follow the lines back in time from parent to parent. Tap anyone to zoom in to their own family, then tap from person to person. Striped cards are not yet proved.', btn('Got it', 'gotIt'), 0)
-function drawTools() { const zoomed = view === 'tree' && (k > 1.05 || selected); $('.brand').hidden = zoomed; $('.fit').hidden = !zoomed
-  tools.innerHTML = (view === 'tree' && data.people.length ? btn('−', 'zoomOut', '', 'icon" aria-label="Zoom out') + btn('+', 'zoomIn', '', 'icon" aria-label="Zoom in') : '') + btn('<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="6.5"/><path d="M16 16l4.5 4.5"/></svg>', 'search', '', 'icon" aria-label="Search people') }
+function drawTools() { const zoomed = view === 'tree' && (k > 1.05 || selected) || view === 'timeline' && (selected || riverZoomed()); $('.brand').hidden = zoomed; $('.fit').hidden = !zoomed
+  const now = (view === 'tree' || view === 'timeline') && data.people.length; if (drawTools.was === now) return; drawTools.was = now
+  tools.innerHTML = (now ? btn('−', 'zoomOut', '', 'icon" aria-label="Zoom out') + btn('+', 'zoomIn', '', 'icon" aria-label="Zoom in') : '') + btn('<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="6.5"/><path d="M16 16l4.5 4.5"/></svg>', 'search', '', 'icon" aria-label="Search people') }
 /* Zoom about a point. Zooming out past a person's family returns to the whole tree. */
 const maxK = () => Math.max(1.5, 200 / geo.d, 62 / geo.a), minK = () => scene.id ? .55 : 1
 function zoomTo(nk, ax = tree.clientWidth / 2, ay = tree.clientHeight / 2) {
@@ -317,7 +332,118 @@ function gestures() {
 }
 document.addEventListener('gesturestart', e => e.preventDefault())
 
-/* ---------- one person: relations, records, life ---------- */
+/* ---------- lives: when each person lived, and their story in words ---------- */
+const NOW = new Date().getFullYear() + new Date().getMonth() / 12
+const MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December']
+const core = s => String(s || '').replace(/\s*\(.*?\)/g, '').trim(), aside = s => /\((.*?)\)/.exec(s || '')?.[1] || ''
+const exact = s => /^\d{1,2} [A-Z][a-z]+ \d{4}$/.test(core(s))
+/* A number that sorts any of the date styles in the tree: "12 December 1901", "July-September 1885 (registered)", "about 1850". */
+function stamp(s) {
+  const y = +year(s), t = core(s); if (!y) return 0
+  const m = MONTHS.findIndex(n => t.includes(n.slice(0, 3))), d = +(/\b(\d{1,2}) [A-Z]/.exec(t)?.[1] || 0)
+  return y + Math.max(0, m) / 12 + d / 372
+}
+/* "on 9 September 1873", "in April 1958", "in about 1850", "between July and September 1885" */
+function whenText(s) {
+  const t = core(s), q = /^([A-Z][a-z]+)(?:-| to )([A-Z][a-z]+) (\d{4})$/.exec(t)
+  return q ? 'between ' + q[1] + ' and ' + q[2] + ' ' + q[3] : /^\d{1,2} /.test(t) ? 'on ' + t : 'in ' + t.replace(/(\d{4})-(\d{4})/, '$1–$2')
+}
+/* Birth years that are not recorded are guessed from the nearest relatives, so everyone has a place in time.
+   A life runs to the death if known, to today for the living, and otherwise fades out after the last record. */
+function lives() {
+  const m = new Map(data.people.map(p => [p.id, { p, b: stamp(p.birth), d: stamp(p.death), marks: [] }])), of = l => l.map(x => x && m.get(x.id)?.b).filter(Boolean)
+  for (let pass = 0; pass < 8; pass++) for (const v of m.values()) if (!v.b) {
+    const p = v.p, mates = of(matesOf(p)), kids = of(kidsOf(p.id)), ups = of([get(p.father), get(p.mother)]), sibs = of(sibsOf(p))
+    const wed = Math.min(...data.events.filter(e => e.person === p.id && /marriage/i.test(e.title)).map(e => +year(e.date) || 9999))
+    let g = mates.length ? mates[0] + (p.sex === 'F' ? 2 : -2) : sibs.length ? sibs.reduce((a, b) => a + b, 0) / sibs.length : wed < 9999 ? wed - 25 : ups.length ? Math.max(...ups) + 28 : v.d ? v.d - 60 : 0
+    if (kids.length) g = Math.min(g || 9999, Math.min(...kids) - (g ? 17 : 28))
+    if (g && ups.length) g = Math.max(g, Math.max(...ups) + 15)
+    if (g) { v.b = Math.round(g); v.est = 1 }
+  }
+  const rootB = m.get(data.root)?.b || NOW - 40
+  for (const v of m.values()) {
+    const p = v.p; if (!v.b) { v.b = rootB - 30 * (L.where.get(p.id)?.cell.g || 0); v.est = 1 }
+    for (const x of [...data.docs, ...data.events]) if (x.person === p.id && stamp(x.date) >= v.b && stamp(x.date) <= v.b + 104) v.marks.push(stamp(x.date))
+    v.known = Math.max(v.b, v.d, ...v.marks.filter(t => !v.d || t <= v.d), ...kidsOf(p.id).map(k => m.get(k.id).b).filter(t => t < v.b + 70))
+    v.living = !v.d && !p.deathPlace && v.b > NOW - 100
+    v.end = v.d || (v.living ? NOW : Math.min(NOW, Math.max(v.known + 4, v.b + 68))); v.fade = !v.d && !v.living
+  }
+  return m
+}
+const pron = p => p.sex === 'F' ? ['She', 'her', 'her'] : p.sex === 'M' ? ['He', 'his', 'him'] : [first(p), first(p) + '’s', first(p)]
+const numWord = n => ['no', 'one', 'two', 'three', 'four', 'five', 'six', 'seven', 'eight', 'nine', 'ten', 'eleven', 'twelve'][n] ?? String(n)
+const nth = n => ['', 'first', 'second', 'third', 'fourth', 'fifth', 'sixth', 'seventh', 'eighth', 'ninth', 'tenth', 'eleventh', 'twelfth'][n] || n + 'th'
+const birthName = x => x.maiden ? [...plain(x.name).split(' ').slice(0, -1), x.maiden].join(' ') : plain(x.name)
+const list = a => a.length < 2 ? a.join('') : a.slice(0, -1).join(', ') + ' and ' + a.at(-1)
+/* Age on a date. It is exact only when both dates are full ones; a guessed birth year gives no age at all. */
+function ageAt(p, s) {
+  const v = Life.get(p.id), t = stamp(s); if (!v || v.est || !p.birth || !t || t < v.b) return null
+  const both = exact(p.birth) && exact(s); return { n: Math.floor(t - v.b + 1e-6), about: !both }
+}
+const aged = a => !a ? '' : a.n < 1 ? ', before ' + 'a first birthday' : ', aged ' + (a.about ? 'about ' : '') + a.n
+const wedding = (p, m) => data.events.filter(e => /marriage/i.test(e.title) && (e.person === p.id && e.title.includes(first(m)) || e.person === m.id && e.title.includes(first(p)))).sort((a, b) => stamp(a.date) - stamp(b.date))[0]
+function bornLine(p) {
+  const F = get(p.father), M = get(p.mother), v = Life.get(p.id), sibs = F || M ? data.people.filter(x => x.father === p.father && x.mother === p.mother).sort((a, b) => Life.get(a.id).b - Life.get(b.id).b) : [p]
+  const sure = sibs.every(x => !Life.get(x.id).est) && sibs.filter(x => Math.floor(Life.get(x.id).b) === Math.floor(v.b)).length === 1, known = v.b < 1920 ? 'known ' : ''
+  const kin = !(F || M) ? '' : (sibs.length > 1 ? (sure ? 'the ' + nth(sibs.indexOf(p) + 1) : 'one') + ' of ' + numWord(sibs.length) + ' ' + known + 'children' : p.sex === 'F' ? 'daughter' : p.sex === 'M' ? 'son' : 'child') + ' of ' + [F && plain(F.name), M && birthName(M)].filter(Boolean).join(' and ')
+  const born = p.birth || p.place ? (aside(p.birth) === 'baptised' ? ' was baptised' : ' was born') + (p.birth ? ' ' + whenText(p.birth) : '') + (p.place ? ' in ' + p.place : '') : ''
+  if (!born && !kin) return ''
+  let s = first(p) + (born ? born + (kin ? ', ' + kin : '') : ' was ' + kin.replace(/^(son|daughter|child)/, 'a $1')) + '.'
+  for (const [x, who] of [[M, 'mother'], [F, 'father']]) { const a = x && !v.est && stamp(x.death) && stamp(x.death) - v.b; if (a && a >= 0 && a < 16 && (!v.d || stamp(x.death) <= v.d)) s += ' ' + pron(p)[0] + ' was ' + (a < 1.5 ? 'a baby' : 'about ' + numWord(Math.floor(a))) + ' when ' + pron(p)[1] + ' ' + who + ' died.' }
+  return s
+}
+function familyLines(p) {
+  const [He] = pron(p), v = Life.get(p.id), out = [], kids = kidsOf(p.id).sort((a, b) => Life.get(a.id).b - Life.get(b.id).b), with_ = m => kids.filter(k => k.father === m.id || k.mother === m.id)
+  const known = v.b < 1900 ? 'known ' : '', have = m => v.living && Life.get(m.id).living ? 'have' : 'had'   // old families are rarely complete, so say so
+  const say = ks => ks.length === 1 ? 'one ' + known + (ks[0].sex === 'F' ? 'daughter' : ks[0].sex === 'M' ? 'son' : 'child') + ', ' + first(ks[0]) + (year(ks[0].birth) ? ' (' + year(ks[0].birth) + ')' : '')
+    : numWord(ks.length) + ' ' + known + 'children' + (ks.length > 8 ? (year(ks[0].birth) && year(ks.at(-1).birth) ? ' between ' + year(ks[0].birth) + ' and ' + year(ks.at(-1).birth) : '') : ': ' + list(ks.map(k => first(k) + (year(k.birth) ? ' (' + year(k.birth) + ')' : ''))))
+  const fams = matesOf(p).map(m => ({ m, ks: with_(m), e: wedding(p, m) })).sort((a, b) => (stamp(a.e?.date) || Life.get(a.ks[0]?.id)?.b || 9999) - (stamp(b.e?.date) || Life.get(b.ks[0]?.id)?.b || 9999))
+  for (const { m, ks, e } of fams) {
+    if (e) out.push(He + ' married ' + birthName(m) + ' ' + whenText(e.date) + (e.place ? ' in ' + e.place : '') + (v.living ? '' : aged(ageAt(p, e.date))) + '.' + (ks.length ? ' They ' + have(m) + ' ' + say(ks) + '.' : ''))
+    else if (ks.length) out.push(He + ' and ' + birthName(m) + ' ' + have(m) + ' ' + say(ks) + '.')
+  }
+  const alone = kids.filter(k => !get(k.father === p.id ? k.mother : k.father)); if (alone.length) out.push(He + ' had ' + say(alone) + '.')
+  return out
+}
+function diedLine(p) {
+  if (!p.death && !p.deathPlace) return ''
+  const [He, his] = pron(p), n = aside(p.death), where = p.deathPlace ? ' in ' + p.deathPlace : '', a = aged(ageAt(p, p.death)).replace('a first', his + ' first'), bur = /^buried (.+)/.exec(n)
+  if (!p.death) return He + ' died' + where + '.'
+  if (n === 'registered') return (p.sex ? his[0].toUpperCase() + his.slice(1) : his) + ' death was registered ' + whenText(p.death) + where + a + '.'
+  if (n === 'buried') return He + ' was buried ' + whenText(p.death) + where + a + '.'
+  return He + ' died ' + whenText(p.death) + where + a + (bur ? (a ? ',' : '') + ' and was buried on ' + bur[1] : '') + '.'
+}
+/* A life in a few paragraphs: where they came from, the story the records tell, then marriage, children and death. */
+const biography = p => [bornLine(p), p.story, [...familyLines(p), diedLine(p)].join(' ')].filter(Boolean)
+const paras = t => String(t || '').split(/\n\s*\n/).map(x => x.trim()).filter(Boolean)
+
+/* What was happening in the country during a life. The first number is the year; a 1 marks the events no life should miss. */
+const ERA = [[1746, 'Battle of Culloden'], [1775, 'American War of Independence begins'], [1789, 'French Revolution begins'], [1801, 'First census of England and Wales'], [1805, 'Battle of Trafalgar'], [1815, 'Battle of Waterloo', 1], [1830, 'First railway between two cities opens'], [1837, 'Victoria becomes queen, and every birth, marriage and death is registered from now on', 1], [1841, 'First census to name everyone'], [1851, 'The Great Exhibition'], [1870, 'Education Act: a school place for every child'], [1901, 'Queen Victoria dies'], [1914, 'First World War begins', 1], [1918, 'First World War ends. The first women get the vote', 1], [1926, 'The General Strike'], [1939, 'Second World War begins', 1], [1945, 'Second World War ends', 1], [1948, 'The NHS begins'], [1953, 'Coronation of Elizabeth II'], [1969, 'First Moon landing']]
+/* Everything dated in one life, in order: their own events and records, the family around them, and the wider world. */
+function chronicle(p) {
+  const v = Life.get(p.id), id = p.id, rows = [], [, his] = pron(p), add = (date, title, o = {}) => { const t = o.t || stamp(date); if (t || o.undated) rows.push({ t: t || 9998, date, title, ...o }) }
+  const kin = (x, a, b, c) => x.sex === 'F' ? a : x.sex === 'M' ? b : c, age = s => { const a = v.living ? null : ageAt(p, s); return a && a.n > 0 ? 'aged ' + (a.about ? 'about ' : '') + a.n : '' }
+  const docs = data.docs.filter(d => d.person === id), evs = data.events.filter(e => e.person === id), same = (e, d) => year(e.date) === year(d.date) && (e.title.slice(0, 14) === d.title.slice(0, 14) || /marriage/i.test(e.title) && /marriage/i.test(d.title) && !/index/i.test(d.title))
+  if (p.birth || p.place) add(p.birth, aside(p.birth) === 'baptised' ? 'Baptised' : 'Born', { place: p.place, n: -2, t: v.b })
+  const used = new Set()
+  for (const e of evs) { const d = docs.find(d => !used.has(d) && same(e, d)); if (d) used.add(d); add(e.date, e.title, { place: e.place, notes: e.notes, doc: d, age: age(e.date), ev: e.id }) }
+  for (const d of docs) if (!used.has(d)) add(d.date, d.title, { place: d.place, doc: d, age: age(d.date), undated: 1 })
+  const inLife = t => t > v.b && t <= (v.d || v.known + 1)
+  for (const m of matesOf(p)) {
+    const e = wedding(p, m); if (e && e.person !== id) add(e.date, 'Married ' + birthName(m), { place: e.place, who: m, age: age(e.date) })
+    if (inLife(stamp(m.death))) add(m.death, kin(m, 'Wife', 'Husband', 'Partner') + ' ' + first(m) + ' died', { place: m.deathPlace, who: m, age: age(m.death), n: 1 })
+  }
+  for (const k of kidsOf(id)) {
+    if (k.birth && inLife(stamp(k.birth) + .01)) add(k.birth, kin(k, 'Daughter', 'Son', 'Child') + ' ' + first(k) + ' born', { place: k.place, who: k, age: age(k.birth) })
+    if (inLife(stamp(k.death))) { const a = ageAt(k, k.death); add(k.death, kin(k, 'Daughter', 'Son', 'Child') + ' ' + first(k) + ' died' + (a ? ', aged ' + (a.about ? 'about ' : '') + a.n : ''), { place: k.deathPlace, who: k, n: 1 }) }
+  }
+  for (const [x, who] of [[get(p.father), 'Father'], [get(p.mother), 'Mother']]) if (x && inLife(stamp(x.death))) add(x.death, who + ' ' + first(x) + ' died', { place: x.deathPlace, who: x, age: age(x.death), n: 1 })
+  if (!v.living && !v.est) { const era = ERA.filter(([y]) => y > v.b + 2 && y <= (v.d || v.known)), top = era.filter(e => e[2]); for (const [y, t] of [...top, ...era.filter(e => !e[2]).slice(0, Math.max(0, 4 - top.length))]) add(String(y), t, { era: 1, age: age(String(y)), n: -1 }) }
+  if (p.death || p.deathPlace) add(p.death, aside(p.death) === 'buried' ? 'Buried' : 'Died', { place: p.deathPlace, age: age(p.death), n: 2, t: v.d || 9997 })
+  return rows.sort((a, b) => Math.floor(a.t) - Math.floor(b.t) || (a.n || 0) - (b.n || 0) || a.t - b.t)
+}
+
+/* ---------- one person: their story first, then their life in order, then family and sources ---------- */
 const chip = (p, cls = '') => '<button class="p ' + cls + '" style="--k:' + colour(p) + '" data-go="p/' + p.id + '">' + esc(plain(p.name)) + '<em>' + (dates(p) || 'dates unknown') + '</em></button>'
 const row = p => '<button class="row" style="--k:' + colour(p) + '" data-go="p/' + p.id + '"><span>' + esc(p.name) + '<small>' + esc([dates(p), p.place].filter(Boolean).join(' · ')) + '</small></span><small>' + esc(relation(p)) + '</small></button>'
 const hasPic = d => d.src || /^data:image\/(png|jpeg|webp);base64,/.test(d.file || '')
@@ -329,22 +455,28 @@ function events() {
   for (const p of data.people) for (const [b, pl, t] of [['birth', 'place', 'Born'], ['death', 'deathPlace', 'Died']]) if (p[b] || p[pl]) all.push({ person: p.id, date: p[b] || '', place: p[pl] || '', title: t, n: t === 'Born' ? -1 : 1 })
   return all.sort((a, b) => byDate(a, b) || (a.n || 0) - (b.n || 0))
 }
+/* A find worth showing off. They come from the "highlights" list in the family file. */
+const findCard = h => { const d = data.docs.find(x => x.id === h.doc), tag = d ? 'button' : 'div'
+  return '<' + tag + ' class="find"' + (d ? ' data-go="d/' + d.id + '"' : '') + '>' + (d && hasPic(d) ? '<img data-doc="' + d.id + '" alt="">' : '') + '<span><b>' + esc(h.title) + '</b><small>' + esc([h.date, h.place].filter(Boolean).join(' · ')) + '</small>' + paras(h.text).map(t => '<p>' + esc(t) + '</p>').join('') + (d ? '<em>See the record</em>' : '') + '</span></' + tag + '>' }
 function person(id) {
-  const p = get(id); if (!p) return go('tree')
-  const kids = data.people.filter(x => x.father === id || x.mother === id), partners = matesOf(p)
-  const sibs = data.people.filter(x => x !== p && (p.father && x.father === p.father || p.mother && x.mother === p.mother)), par = [get(p.father), get(p.mother)].filter(Boolean)
+  const p = get(id); if (!p) return go(homeView())
+  const kids = kidsOf(id), partners = matesOf(p), sibs = sibsOf(p), par = [get(p.father), get(p.mother)].filter(Boolean), full = sheet.classList.contains('full')
   const born = (a, b) => (year(a.birth) || 9999) - (year(b.birth) || 9999), group = (t, l, cls = '') => l.length ? '<small>' + t + '</small><div class="' + cls + '">' + l.map(x => chip(x)).join('') + '</div>' : ''
-  const docs = data.docs.filter(d => d.person === id).sort(byDate), life = events().filter(e => e.person === id), full = sheet.classList.contains('full')
-  const fact = (t, a) => a.some(Boolean) ? '<div><dt>' + t + '</dt><dd>' + esc(a.filter(Boolean).join(', ')) + '</dd></div>' : ''
   const block = (t, body) => body ? '<section><h3>' + t + '</h3>' + body + '</section>' : '', fold = (t, s) => s ? '<details><summary>' + t + '</summary><div class="body">' + s + '</div></details>' : ''
-  sheet.innerHTML = '<div class="grab"><div><h2>' + esc(p.name) + '<small>' + esc([relation(p), dates(p)].filter(Boolean).join(' · ')) + '</small></h2>' + btn('×', 'close', '', 'icon close" aria-label="Close') + '</div>' + btn([docs.length && docs.length + (docs.length > 1 ? ' records' : ' record'), p.story && 'story', 'family and details'].filter(Boolean).join(', ').replace(/^./, c => c.toUpperCase()) + ' ↑', 'more', '', 'btn dark more') + '</div><div class="scroll"><dl class="facts">' + (p.maiden ? fact('Née', [p.maiden]) : '') + fact('Born', [p.birth, p.place]) + fact('Died', [p.death, p.deathPlace]) + '</dl>'
-    + (p.confidence ? '<span class="conf' + (maybe(p) ? ' maybe' : '') + '">' + esc(p.confidence === 'Confirmed by records' && p.source && !p.source.includes('http') ? 'Confirmed by the family' : p.confidence) + '</span>' : '')
+  const life = chronicle(p).map(r => {
+    const body = '<b>' + (r.t < 9990 ? Math.floor(r.t) : '—') + '</b><span><i>' + esc(r.title) + (r.notes ? '. ' + esc(r.notes) : '') + '</i><small>' + esc([core(r.date) !== String(Math.floor(r.t)) && r.date, r.place, r.age].filter(Boolean).join(' · ')) + '</small></span>' + (r.doc && hasPic(r.doc) ? '<img data-doc="' + r.doc.id + '" alt="">' : '')
+    return r.doc ? '<li><button data-go="d/' + r.doc.id + '">' + body + '</button></li>' : r.who ? '<li class="near"><button data-go="p/' + r.who.id + '" style="--k:' + colour(r.who) + '">' + body + '</button></li>' : '<li class="' + (r.era ? 'era' : '') + '"><div>' + body + '</div></li>'
+  }).join('')
+  const tale = biography(p), finds = data.highlights.filter(h => h.person === id)
+  sheet.innerHTML = '<div class="grab"><div><h2>' + esc(p.name) + '<small>' + esc([relation(p), dates(p)].filter(Boolean).join(' · ')) + '</small></h2>' + btn('×', 'close', '', 'icon close" aria-label="Close') + '</div></div><div class="scroll">'
+    + (maybe(p) ? '<span class="conf maybe">' + esc(p.confidence) + ': this link is not yet proved</span>' : '')
+    + finds.map(findCard).join('')
+    + (tale.length ? '<div class="bio">' + tale.map(t => '<p>' + esc(t) + '</p>').join('') + '</div>' : '<p class="soft">Nothing is recorded about ' + esc(first(p)) + ' yet beyond the name.</p>')
+    + '<div class="acts jump">' + btn('Take the tour from ' + esc(first(p)), 'tour', id, 'btn dark') + (view === 'tree' ? btn('See on the timeline', 'swap', id) : btn('See in the tree', 'swap', id)) + '</div>'
+    + block('Life', life ? '<ol class="life">' + life + '</ol>' : '')
     + block('Family', '<div class="fam">' + group('Parents', par, 'two') + group(partners.length > 1 ? 'Partners' : 'Partner', partners) + group('Children', kids.sort(born)) + group('Brothers and sisters', sibs.sort(born)) + '</div>' + (par.length + kids.length + sibs.length ? '' : '<p class="soft">No relatives recorded yet.</p>'))
-    + block('Records <small>' + (docs.length || '') + '</small>', docs.length ? '<div class="strip">' + docs.map(d => docCard(d)).join('') + '</div>' : '')
-    + block('Story', p.story ? '<p class="prose">' + esc(p.story) + '</p>' : '')
-    + block('Life', life.length ? '<ul class="life">' + life.map(e => '<li><b>' + (year(e.date) || '—') + '</b><p>' + esc(e.title) + (e.notes ? '. ' + esc(e.notes) : '') + '<br><small>' + esc([e.date, e.place].filter(Boolean).join(' · ')) + '</small>' + (e.id ? ' ' + btn('Edit', 'event', e.id, 'soft" style="font-size:14px;text-decoration:underline') : '') + '</p></li>').join('') + '</ul>' : '')
-    + '<section>' + fold('Research notes', link(p.notes || '')) + fold('Sources', link((p.source || '').replace(/(https?:\/\/\S+)\s+/g, '$1\n')))
-    + fold('Edit or add to this person', '<div class="acts">' + btn('Edit details', 'edit', id) + (p.father ? '' : btn('Add father', 'addFather', id)) + (p.mother ? '' : btn('Add mother', 'addMother', id)) + btn('Add child', 'addChild', id) + btn('Add record', 'newDoc', id) + btn('Add event', 'newEvent', id) + (id === data.root ? '' : btn('Make home person', 'home', id)) + btn('Remove person', 'removePerson', id) + '</div>') + '</section></div>'
+    + '<section>' + (maybe(p) ? '' : p.confidence ? '<p class="soft">' + esc(p.confidence === 'Confirmed by records' && p.source && !p.source.includes('http') ? 'Confirmed by the family' : p.confidence) + '</p>' : '') + fold('Research notes', link(p.notes || '')) + fold('Sources', link((p.source || '').replace(/(https?:\/\/\S+)\s+/g, '$1\n')))
+    + fold('Edit on this device', '<div class="acts">' + btn('Edit details', 'edit', id) + (p.father ? '' : btn('Add father', 'addFather', id)) + (p.mother ? '' : btn('Add mother', 'addMother', id)) + btn('Add child', 'addChild', id) + btn('Add record', 'newDoc', id) + btn('Add event', 'newEvent', id) + (id === data.root ? '' : btn('Make home person', 'home', id)) + btn('Remove person', 'removePerson', id) + '</div>') + '</section></div>'
   sheet.hidden = false; document.body.classList.add('open'); sheet.classList.toggle('full', full && !wide()); hydrate(sheet); swipe()
 }
 function closeSheet() { sheet.hidden = true; sheet.innerHTML = ''; sheet.classList.remove('full'); document.body.classList.remove('open'); selected = 0 }
@@ -355,14 +487,14 @@ function swipe() {
   h.onpointermove = e => { if (y0 === null) return; y = e.clientY; sheet.style.height = clamp(80, h0 + y0 - y, innerHeight - 10) + 'px' }
   h.onpointerup = h.onpointercancel = e => {
     if (y0 === null) return; const d = y - y0, v = d / Math.max(1, e.timeStamp - t0), full = sheet.classList.contains('full'); y0 = null; sheet.classList.remove('drag'); sheet.style.height = ''
-    if (Math.abs(d) < 6) sheet.classList.toggle('full'); else if (d < -50 || v < -.4) sheet.classList.add('full'); else if (d > 50 || v > .4) full && d < innerHeight * .55 ? sheet.classList.remove('full') : go('tree')
+    if (Math.abs(d) < 6) sheet.classList.toggle('full'); else if (d < -50 || v < -.4) sheet.classList.add('full'); else if (d > 50 || v > .4) full && d < innerHeight * .55 ? sheet.classList.remove('full') : go(homeView())
   }
   s.onscroll = () => { if (s.scrollTop > 24) sheet.classList.add('full') }
 }
 
 /* ---------- one record ---------- */
 function record(id) {
-  const d = data.docs.find(x => x.id === id); if (!d) return go('tree')
+  const d = data.docs.find(x => x.id === id); if (!d) return go(homeView())
   const set = data.docs.filter(x => x.person === d.person).sort(byDate), i = set.indexOf(d), p = get(d.person)
   dlg.className = 'view'
   dlg.innerHTML = '<div><div class="bar"><h2>' + esc(d.title) + '</h2>' + btn('×', 'closeDoc', '', 'icon close" aria-label="Close') + '</div>' + (hasPic(d) ? '<div class="stage"><img alt="Scan of ' + esc(d.title) + '"><p>Loading…</p></div>' : '')
@@ -397,10 +529,6 @@ const kindOf = d => Object.keys(kinds).find(n => kinds[n](d)) || 'Other'
 function records() {
   const list = data.docs.filter(d => inLine(get(d.person)) && (!kind || kindOf(d) === kind)).sort(byDate), have = [...Object.keys(kinds), 'Other'].filter(n => data.docs.some(d => kindOf(d) === n))
   main.innerHTML = '<section class="page"><h1>Records</h1><div class="search">' + lines() + '<div class="chips" role="group" aria-label="Type of record"><button data-act="kind" data-id="" aria-pressed="' + !kind + '">All types</button>' + have.map(n => '<button data-act="kind" data-id="' + n + '" aria-pressed="' + (kind === n) + '">' + n + '</button>').join('') + '</div></div><p class="soft">' + list.length + (list.length === 1 ? ' record' : ' records') + ', oldest first</p><div class="grid">' + list.map(d => docCard(d, 1)).join('') + '</div></section>'; hydrate(main)
-}
-function timeline() {
-  let dec = ''; const list = events().filter(e => inLine(get(e.person)) && year(e.date))
-  main.innerHTML = '<section class="page"><h1>Timeline</h1><div class="search">' + lines() + '</div>' + list.map(e => { const d = year(e.date).slice(0, 3) + '0s', p = get(e.person), h = d !== dec ? '<h2 class="dec">' + (dec = d) + '</h2>' : ''; return h + '<button class="row" style="--k:' + colour(p) + '" data-go="p/' + p.id + '"><span>' + esc(p.name) + '<small>' + esc([e.title, e.place].filter(Boolean).join(' · ')) + '</small></span><small>' + esc(e.date) + '</small></button>' }).join('') + '</section>'
 }
 function summary() {
   const cite = [], ref = s => { if (!s) return ''; if (!cite.includes(s)) cite.push(s); return ' <sup>[' + (cite.indexOf(s) + 1) + ']</sup>' }
@@ -470,7 +598,7 @@ async function restore(file) {
   try {
     const d = JSON.parse(await file.text()); for (const l of [d.people, d.docs, d.events]) for (const x of l) if (!Number.isSafeInteger(x.id) || Object.values(x).some(y => typeof y !== 'string' && !Number.isSafeInteger(y))) throw 0
     if (!d.people.every(p => p.name) || d.people.length && !d.people.some(p => p.id === d.root)) throw 0
-    if (confirm('Replace the tree on this device with this backup?')) { data = d; await after('tree') }
+    if (confirm('Replace the tree on this device with this backup?')) { data = d; await after(homeView()) }
   } catch { alert('That file isn’t a Family Tree backup.') }
 }
 const sample = () => { const n = ['Alex Reed', 'James Reed', 'Ruth Lane', 'Henry Reed', 'Iris Bell', 'Arthur Lane', 'Mary Webb', 'William Reed', 'Ada Field', 'George Bell', 'Alice Wood', 'John Lane', 'Nora West', 'Samuel Webb', 'Rose Hill']; return { ...blank(), root: 1, people: [...n.map((name, i) => ({ name, id: i + 1, sex: i % 2 ? 'M' : 'F', birth: String(1987 - Math.floor(Math.log2(i + 1)) * 30 - i % 3), place: ['Bath', 'Bristol', 'Cardiff'][i % 3], father: i < 7 ? 2 * i + 2 : 0, mother: i < 7 ? 2 * i + 3 : 0, source: 'Fictional example' })), { id: 20, name: 'Clara Reed', sex: 'F', birth: '1929', place: 'Bristol', father: 8, mother: 9 }], docs: [{ id: 51, person: 4, title: 'A letter from Bristol', date: '1952', text: 'Dear Iris,\n\nThe new workshop opens on Monday. I can see the harbour from my bench.\n\nHenry', source: 'Fictional example' }], events: [{ id: 52, person: 4, title: 'A new workshop', date: '1952', place: 'Bristol' }] } }
@@ -478,14 +606,15 @@ const sample = () => { const n = ['Alex Reed', 'James Reed', 'Ruth Lane', 'Henry
 /* ---------- actions and routing ---------- */
 const remove = async (what, f, h) => { if (confirm('Remove this ' + what + '?')) { f(); await after(h) } }
 const act = {
-  gotIt() { toastBox.hidden = true; try { localStorage.tip = 1 } catch {} }, help() { dlg.close(); go('tree'); treeHelp() },
-  menu() { modal('Family Tree', '<p class="soft">' + data.people.length + ' people · ' + data.docs.length + ' records' + (example ? '. This example is fictional.' : edited ? '. Your edits are saved on this device only.' : '') + '</p><div style="display:grid;gap:8px">' + btn('How to read the tree', 'help') + (innerHeight > 500 ? btn(upright ? 'Show ancestors to the right' : 'Show ancestors at the top', 'turnTree') : '') + btn('Printable summary', 'summary') + btn('Add a person', 'edit', 0) + btn('Download a backup', 'backup') + (edited && window.latest && !example ? btn('Undo all my edits', 'useLatest') : '') + (hosted?.enc ? btn('Lock on this device', 'lock') : '') + btn(example ? 'Leave the example' : 'Open a fictional example', 'example') + '</div>' + (example ? '' : '<label>Restore a backup<input type="file" accept=".json" id="restore"></label>')); const r = $('#restore'); if (r) r.onchange = () => r.files[0] && restore(r.files[0]) },
+  gotIt() { toastBox.hidden = true; try { localStorage[view === 'timeline' ? 'tipTime' : 'tip'] = 1 } catch {} }, help() { dlg.close(); go('tree'); treeHelp() }, helpTime() { dlg.close(); go('timeline'); timeHelp() },
+  menu() { modal('Family Tree', '<p class="soft">' + data.people.length + ' people · ' + data.docs.length + ' records' + (example ? '. This example is fictional.' : edited ? '. Your edits are saved on this device only.' : '') + '</p><div style="display:grid;gap:8px">' + (data.people.length ? btn(data.highlights.length ? 'Play the family story' : 'Take the tour', 'story', '', 'btn dark') + btn('How to read the timeline', 'helpTime') : '') + btn('How to read the tree', 'help') + (innerHeight > 500 ? btn(upright ? 'Show ancestors to the right' : 'Show ancestors at the top', 'turnTree') : '') + btn('Printable summary', 'summary') + btn('Add a person', 'edit', 0) + btn('Download a backup', 'backup') + (edited && window.latest && !example ? btn('Undo all my edits', 'useLatest') : '') + (hosted?.enc ? btn('Lock on this device', 'lock') : '') + btn(example ? 'Leave the example' : 'Open a fictional example', 'example') + '</div>' + (example ? '' : '<label>Restore a backup<input type="file" accept=".json" id="restore"></label>')); const r = $('#restore'); if (r) r.onchange = () => r.files[0] && restore(r.files[0]) },
   search() { query = ''; line = -1; go('people'); setTimeout(() => $('#q')?.focus(), 60) },
-  fit() { if (selected) go('tree'); else stage(0, 1) },
-  zoomIn() { zoomTo(k * 1.5) }, zoomOut() { zoomTo(k / 1.5) },
+  fit() { if (view === 'timeline') { if (selected) go('timeline'); riverFit() } else if (selected) go('tree'); else stage(0, 1) },
+  zoomIn() { view === 'timeline' ? riverZoom(1.6) : zoomTo(k * 1.5) }, zoomOut() { view === 'timeline' ? riverZoom(1 / 1.6) : zoomTo(k / 1.5) },
   turnTree() { upright = !upright; try { localStorage.upright = upright ? 1 : '' } catch {} dlg.close(); if (view === 'tree') stage(selected, 1); else go('tree') },
-  more() { sheet.classList.add('full') }, close() { go('tree') },
-  closeDoc() { const d = data.docs.find(x => '#d/' + x.id === location.hash); history.state?.in ? history.back() : go(d ? 'p/' + d.person : 'tree') }, closeModal() { dlg.close() }, turn(id) { history.replaceState(history.state, '', '#d/' + id); record(id) },
+  close() { go(homeView()) }, swap(id) { go((view === 'tree' ? 't/' : 'p/') + id, 1) }, tour(id) { go(id ? 'tour/' + id : 'tour') }, story() { dlg.close(); go('tour') },
+  closeDoc() { const d = data.docs.find(x => '#d/' + x.id === location.hash); history.state?.in ? history.back() : go(d ? 'p/' + d.person : homeView()) }, closeModal() { dlg.close() }, turn(id) { history.replaceState(history.state, '', '#d/' + id); record(id) },
+  tourStep(n) { tourStep(n) }, tourEnd() { tourEnd() }, tourChapters() { tourChapters() }, tourGo(i) { dlg.close(); tourShow(i) }, tourPerson(id) { go('t/' + id) },
   line(id) { line = id; redraw() }, kind(id) { kind = id; redraw() }, print() { window.print() }, summary() { dlg.close(); go('summary') },
   edit(id) { editPerson(id) }, addFather(id) { editPerson(0, 'father', id) }, addMother(id) { editPerson(0, 'mother', id) }, addChild(id) { editPerson(0, 'child', id) },
   newDoc(id) { editItem('docs', 0, id) }, newEvent(id) { editItem('events', 0, id) }, doc(id) { editItem('docs', id) }, event(id) { editItem('events', id) },
@@ -498,9 +627,10 @@ const act = {
   async lock() { await idb('readwrite', s => s.delete('key')); location.reload() },
   async example() { dlg.close(); example = !example; k = 1; if (example) { use(sample()); view = ''; go('tree') } else { location.hash = '#tree'; location.reload() } }
 }
-const views = { tree: treeView, people, records, timeline, map, summary }
-const tabs = [['tree', 'Tree', 'M5 4v5h14V4M12 9v6M6 20v-5h12v5'], ['people', 'People', 'M9 11a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7M2.5 20c0-4 3-6 6.500-6s6.500 2 6.500 6M16 4.500a3.500 3.500 0 0 1 0 6.300M18.500 14.500c2 .8 3 2.700 3 5.500'], ['records', 'Records', 'M6 3h9l4 4v14H6zM15 3v4h4M9 12h7M9 16h7'], ['timeline', 'Timeline', 'M7 3v18M7 7h12M7 12h8M7 17h10'], ['map', 'Map', 'M12 21s-7-6-7-11.500a7 7 0 0 1 14 0C19 15 12 21 12 21zM12 12a2.500 2.500 0 1 0 0-5 2.500 2.500 0 0 0 0 5']]
-const go = h => { if (location.hash === '#' + h) return route(); history.pushState({ in: 1 }, '', '#' + h); route() }
+const views = { timeline: timelineView, tree: treeView, people, records, map, summary }
+const tabs = [['timeline', 'Timeline', 'M3 7h9M8 12h13M5 17h10M3 7v0M8 12v0M5 17v0'], ['tree', 'Tree', 'M5 4v5h14V4M12 9v6M6 20v-5h12v5'], ['people', 'People', 'M9 11a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7M2.5 20c0-4 3-6 6.500-6s6.500 2 6.500 6M16 4.500a3.500 3.500 0 0 1 0 6.300M18.500 14.500c2 .8 3 2.700 3 5.500'], ['records', 'Records', 'M6 3h9l4 4v14H6zM15 3v4h4M9 12h7M9 16h7'], ['map', 'Map', 'M12 21s-7-6-7-11.500a7 7 0 0 1 14 0C19 15 12 21 12 21zM12 12a2.500 2.500 0 1 0 0-5 2.500 2.500 0 0 0 0 5']]
+/* A link to a person opens them where you are now: on the timeline or in the tree. */
+const go = (h, as) => { if (!as && h.startsWith('p/') && stay === 't' && data.people.length) h = 't' + h.slice(1); if (location.hash === '#' + h) return route(); history.pushState({ in: 1 }, '', '#' + h); route() }
 function redraw() { const y = scrollY; views[view](); scrollTo(0, y) }
 function show(v) {
   if (v === view) return; scrolls[view] = scrollY; view = v
@@ -509,23 +639,30 @@ function show(v) {
 }
 function route() {
   const [h, id] = location.hash.slice(1).split('/')
-  if (h === 'd') { if (!view) show('tree'); return record(+id) }
+  if (h === 'd') { if (!view) show(homeView()); return record(+id) }
   if (dlg.open) dlg.close()
-  if (h === 'p' && get(id)) {
-    const same = view === 'tree' && scene?.id === +id; selected = +id; const fresh = view !== 'tree'; person(+id); show('tree'); if (!same && !fresh) stage(+id, 1); return
+  if (h !== 'tour' && tour) tourClose()
+  if ((h === 'p' || h === 't') && get(id) && (h === 'p' || data.people.length)) {
+    const v = h === 'p' ? 'tree' : 'timeline', same = v === 'tree' && view === 'tree' && scene?.id === +id, fresh = view !== v; stay = h; selected = +id
+    if (fresh) show(v)
+    person(+id); if (v === 'timeline') riverSelect(+id, fresh); else if (!same && !fresh) stage(+id, 1); drawTools(); return
   }
-  const had = selected; closeSheet(); const fresh = view !== 'tree'; show(views[h] ? h : 'tree')
+  if (h === 'tour' && data.people.length) { closeSheet(); show('timeline'); return tourOpen(get(id) ? +id : 0) }
+  const had = selected, v = views[h] ? h : homeView(), fresh = view !== v; closeSheet(); if (v === 'tree') stay = 'p'; else if (v === 'timeline') stay = 't'
+  show(v)
   if (view === 'tree' && had && !fresh && tree) stage(0, 1)
+  if (view === 'timeline' && !fresh) riverSelect(0)
 }
 document.addEventListener('click', e => { const b = e.target.closest('[data-go],[data-act]'); if (!b) return; if (b.dataset.go) return go(b.dataset.go); const id = b.dataset.id; act[b.dataset.act](id === '' || isNaN(id) ? id : +id) })
 dlg.addEventListener('cancel', e => { if (dlg.className === 'view') { e.preventDefault(); act.closeDoc() } })
 dlg.addEventListener('click', e => { if (e.target === dlg && dlg.className !== 'view') dlg.close() })
 document.addEventListener('keydown', e => {
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); act.search() }
-  else if (e.key === 'Escape' && !dlg.open && selected) go('tree')
+  else if (tour && !dlg.open && tourKey(e)) e.preventDefault()
+  else if (e.key === 'Escape' && !dlg.open && selected) go(homeView())
   else if (dlg.open && dlg.className === 'view' && /^Arrow(Left|Right)$/.test(e.key)) $$('.turn button')[e.key === 'ArrowLeft' ? 0 : 1]?.click()
 })
 addEventListener('hashchange', route)
 let sized = innerWidth, later
-addEventListener('resize', () => { clearTimeout(later); later = setTimeout(() => { if (view === 'tree' && tree && data.people.length) { if (innerWidth === sized && !wide() && selected) return; sized = innerWidth; stage(selected) } else if (view === 'map') map() }, 150) })
+addEventListener('resize', () => { clearTimeout(later); later = setTimeout(() => { if (view === 'tree' && tree && data.people.length) { if (innerWidth === sized && !wide() && selected) return; sized = innerWidth; stage(selected) } else if (view === 'timeline') riverResize(); else if (view === 'map') map() }, 150) })
 boot().catch(e => { console.error(e); main.innerHTML = '<div class="empty"><h1>The tree could not load</h1><p class="soft">Check your connection and reload the page.</p></div>' })
