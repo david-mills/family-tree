@@ -1,6 +1,6 @@
 // Shell: newest copy when online, saved copy when offline. Data: kept until a new version is published.
-const SHELL = 'shell-2', DATA = 'data-1'
-self.addEventListener('install', e => { self.skipWaiting(); e.waitUntil(caches.open(SHELL).then(c => c.addAll(['./', 'style.css', 'timeline.js', 'app.js', 'icon.svg']))) })
+const SHELL = 'shell-3', DATA = 'data-1'
+self.addEventListener('install', e => { self.skipWaiting(); e.waitUntil(caches.open(SHELL).then(c => c.addAll(['./', 'style.css', 'timeline.js', 'climb.js', 'app.js', 'icon.svg']))) })
 self.addEventListener('activate', e => e.waitUntil(self.clients.claim()))
 self.addEventListener('fetch', e => {
   const u = new URL(e.request.url); if (e.request.method !== 'GET' || u.origin !== location.origin) return
